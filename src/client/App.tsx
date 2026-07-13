@@ -7,6 +7,7 @@ import {
   Calendar,
   Check,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   Clock,
   Cloud,
@@ -24,6 +25,7 @@ import {
   HardDrive,
   Heart,
   Home,
+  ImageOff,
   ImageUp,
   Images,
   KeyRound,
@@ -41,6 +43,7 @@ import {
   Shield,
   ShieldCheck,
   Sparkles,
+  Tag,
   TrendingUp,
   Trash2,
   Trophy,
@@ -50,10 +53,8 @@ import {
   UserX,
   X
 } from "lucide-react";
-import DOMPurify from "dompurify";
-import { marked } from "marked";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { CSSProperties, FormEvent, ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties, FormEvent, ReactNode, RefObject } from "react";
 import type {
   ActivityItem,
   ActivityResponse,
@@ -64,6 +65,7 @@ import type {
   AdminArtworkReviewSettingsResponse,
   AdminArtworkReviewsResponse,
   AdminAuditLogResponse,
+  AuthBootstrapResponse,
   AuthConfigResponse,
   AuthLoginResponse,
   AuthResponse,
@@ -133,6 +135,7 @@ import type {
   NovelContentFormat,
   NovelExportFormat,
   NovelImportResponse,
+  NovelInteractionResponse,
   NovelListResponse,
   NovelMutationResponse,
   NovelProfileResponse,
@@ -199,14 +202,79 @@ import type {
   UserRole,
   TotpSetupResponse
 } from "../shared/types";
-import { classNames } from "./lib";
+import {
+  apiFetch,
+  apiRequest,
+  apiUploadRequest,
+  classNames,
+  csrfHeaderName,
+  dateFormat,
+  estimateReadMinutes,
+  formatCount,
+  formatDateTime,
+  formatFileSize,
+  fullDateFormat,
+  parseTagListInput,
+  readJsonResponse,
+  setApiCsrfToken
+} from "./lib";
 import { DefaultAvatar } from "./components/DefaultAvatar";
 import { MetricTile } from "./components/MetricTile";
 import { StatusCard } from "./components/StatusCard";
 import { StatusLine } from "./components/StatusLine";
 import { StatusPill } from "./components/StatusPill";
 
-type HealthResponse = {
+const LazyNovelAnalyticsPage = lazy(() =>
+  import("./novels/pages/NovelAnalyticsPage").then(({ NovelAnalyticsPage }) => ({
+    default: NovelAnalyticsPage
+  }))
+);
+const LazyNovelDashboard = lazy(() =>
+  import("./novels/pages/NovelDashboard").then(({ NovelDashboard }) => ({
+    default: NovelDashboard
+  }))
+);
+const LazyNovelProfilePage = lazy(() =>
+  import("./novels/pages/NovelProfilePage").then(({ NovelProfilePage }) => ({
+    default: NovelProfilePage
+  }))
+);
+const LazyNovelHubPage = lazy(() =>
+  import("./novels/pages/NovelHubPage").then(({ NovelHubPage }) => ({ default: NovelHubPage }))
+);
+const LazyNovelDetailPage = lazy(() =>
+  import("./novels/pages/NovelDetailPage").then(({ NovelDetailPage }) => ({
+    default: NovelDetailPage
+  }))
+);
+const LazyNovelSeriesListPage = lazy(() =>
+  import("./novels/pages/NovelSeriesListPage").then(({ NovelSeriesListPage }) => ({
+    default: NovelSeriesListPage
+  }))
+);
+const LazyNovelSeriesPage = lazy(() =>
+  import("./novels/pages/NovelSeriesPage").then(({ NovelSeriesPage }) => ({
+    default: NovelSeriesPage
+  }))
+);
+const LazyNovelFormDrawer = lazy(() =>
+  import("./novels/components/NovelFormDrawer").then(({ NovelFormDrawer }) => ({
+    default: NovelFormDrawer
+  }))
+);
+
+function RouteLoading() {
+  return (
+    <section className="content-main artwork-page-empty" aria-busy="true">
+      <div className="feed-state is-loading" role="status" aria-live="polite">
+        <span className="feed-state-indicator" aria-hidden="true" />
+        <strong>Loading page</strong>
+      </div>
+    </section>
+  );
+}
+
+export type HealthResponse = {
   ok: boolean;
   app: string;
   storage: {
@@ -215,7 +283,7 @@ type HealthResponse = {
   };
 };
 
-const reportReasonOptions: { value: ReportReason; label: string }[] = [
+export const reportReasonOptions: { value: ReportReason; label: string }[] = [
   { value: "spam", label: "Spam" },
   { value: "abuse", label: "Harassment or abuse" },
   { value: "illegal", label: "Illegal content" },
@@ -223,7 +291,7 @@ const reportReasonOptions: { value: ReportReason; label: string }[] = [
   { value: "other", label: "Other" }
 ];
 
-const reportStatusFilterOptions: { value: ReportStatus; label: string }[] = [
+export const reportStatusFilterOptions: { value: ReportStatus; label: string }[] = [
   { value: "open", label: "Open" },
   { value: "resolved", label: "Resolved" },
   { value: "dismissed", label: "Dismissed" }
@@ -237,12 +305,12 @@ const reportTargetFilterOptions: { value: AdminReportTargetFilter; label: string
   { value: "user", label: "Users" }
 ];
 
-const reportReasonFilterOptions: { value: AdminReportReasonFilter; label: string }[] = [
+export const reportReasonFilterOptions: { value: AdminReportReasonFilter; label: string }[] = [
   { value: "all", label: "All reasons" },
   ...reportReasonOptions
 ];
 
-const adminUserStatusFilterOptions: { value: AdminUserStatusFilter; label: string }[] = [
+export const adminUserStatusFilterOptions: { value: AdminUserStatusFilter; label: string }[] = [
   { value: "all", label: "All accounts" },
   { value: "active", label: "Active" },
   { value: "suspended", label: "Suspended" },
@@ -251,13 +319,13 @@ const adminUserStatusFilterOptions: { value: AdminUserStatusFilter; label: strin
   { value: "admin", label: "Admins" }
 ];
 
-const userRoleOptions: { value: UserRole; label: string }[] = [
+export const userRoleOptions: { value: UserRole; label: string }[] = [
   { value: "member", label: "Member" },
   { value: "moderator", label: "Moderator" },
   { value: "admin", label: "Administrator" }
 ];
 
-const matureFilterOptions: { value: MatureFilter; label: string }[] = [
+export const matureFilterOptions: { value: MatureFilter; label: string }[] = [
   { value: "all", label: "All ratings" },
   { value: "general", label: "General" },
   { value: "restricted", label: "Restricted" },
@@ -315,7 +383,7 @@ const donationWallets = [
 
 const donationContactMethods = ["Paypal", "Bank transfer"];
 
-const collectionDiscoverySortOptions: {
+export const collectionDiscoverySortOptions: {
   value: CollectionDiscoverySort;
   label: string;
   icon: typeof Calendar;
@@ -324,7 +392,7 @@ const collectionDiscoverySortOptions: {
   { value: "largest", label: "Largest", icon: Images }
 ];
 
-const creatorDiscoverySortOptions: {
+export const creatorDiscoverySortOptions: {
   value: CreatorDiscoverySort;
   label: string;
   icon: typeof UserPlus;
@@ -344,91 +412,272 @@ const tagPageSortOptions: {
   { value: "rising", label: "Rising", icon: TrendingUp }
 ];
 
-const illustrationSortOptions: { value: SortMode; label: string }[] = [
-  { value: "latest", label: "All work" },
-  { value: "popular", label: "Popular" },
-  { value: "rising", label: "Rising" }
+const illustrationSortOptions: {
+  value: SortMode;
+  label: string;
+  icon: typeof Sparkles;
+}[] = [
+  { value: "latest", label: "Latest", icon: Sparkles },
+  { value: "popular", label: "Popular", icon: Flame },
+  { value: "rising", label: "Rising", icon: TrendingUp },
+  { value: "following", label: "Following", icon: UserPlus },
+  { value: "bookmarks", label: "Bookmarks", icon: Bookmark },
+  { value: "subscriptions", label: "Followed tags", icon: Tag }
 ];
 
-const numberFormat = new Intl.NumberFormat("en", {
-  notation: "compact",
-  maximumFractionDigits: 1
-});
-
-const dateFormat = new Intl.DateTimeFormat("en", {
-  month: "short",
-  day: "numeric"
-});
-
-const fullDateFormat = new Intl.DateTimeFormat("en", {
-  month: "long",
-  day: "numeric",
-  year: "numeric"
-});
-
-const formatCount = (value: number) => numberFormat.format(value);
-
-const readJsonResponse = async <Payload,>(
-  response: Response,
-  fallbackMessage = "Request could not be completed."
-): Promise<Payload> => {
-  const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-  const body = await response.text();
-
-  if (!body) {
-    return {} as Payload;
-  }
-
-  if (!contentType.includes("application/json")) {
-    throw new Error(fallbackMessage);
-  }
-
-  try {
-    return JSON.parse(body) as Payload;
-  } catch {
-    throw new Error(fallbackMessage);
-  }
+type NovelCoverMediaProps = {
+  novel: Pick<Novel, "coverColor" | "coverImageUrl" | "title">;
+  className?: string;
+  fallback?: ReactNode;
+  alt?: string;
+  loading?: "eager" | "lazy";
 };
 
-const formatFileSize = (bytes: number) => {
-  if (bytes >= 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+function NovelCoverMedia({
+  novel,
+  className,
+  fallback = <NotebookText size={18} />,
+  alt = "",
+  loading = "lazy"
+}: NovelCoverMediaProps) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const coverImageUrl = novel.coverImageUrl?.trim() ?? "";
+  if (!coverImageUrl || failedUrl === coverImageUrl) {
+    return <>{fallback}</>;
   }
-  if (bytes >= 1024) {
-    return `${Math.ceil(bytes / 1024)} KB`;
-  }
-  return `${bytes} B`;
+  return (
+    <img
+      className={classNames("novel-cover-image", className)}
+      src={coverImageUrl}
+      alt={alt}
+      loading={loading}
+      decoding="async"
+      onLoad={() => setFailedUrl(null)}
+      onError={() => setFailedUrl(coverImageUrl)}
+    />
+  );
+}
+
+type ArtworkMediaProps = {
+  src: string;
+  alt: string;
+  className?: string;
+  loading?: "eager" | "lazy";
+  style?: CSSProperties;
 };
 
-const formatDateTime = (value: string) => {
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? "Unknown" : fullDateFormat.format(date);
-};
+function ArtworkMedia({
+  src,
+  alt,
+  className,
+  loading = "lazy",
+  style
+}: ArtworkMediaProps) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const mediaUrl = src.trim();
+  if (!mediaUrl || failedUrl === mediaUrl) {
+    return (
+      <span
+        className={classNames("artwork-media", "artwork-media-fallback", className)}
+        style={style}
+        role={alt ? "img" : undefined}
+        aria-label={alt ? `${alt} preview unavailable` : undefined}
+        aria-hidden={alt ? undefined : "true"}
+        title={alt ? "Preview unavailable" : undefined}
+      >
+        <ImageOff size={22} aria-hidden="true" />
+      </span>
+    );
+  }
+  return (
+    <img
+      className={classNames("artwork-media", className)}
+      src={mediaUrl}
+      alt={alt}
+      loading={loading}
+      decoding="async"
+      style={style}
+      onLoad={() => setFailedUrl(null)}
+      onError={() => setFailedUrl(mediaUrl)}
+    />
+  );
+}
 
-const formatReportReason = (reason: string) =>
+export const formatReportReason = (reason: string) =>
   reportReasonOptions.find((option) => option.value === reason)?.label ?? reason;
 
-const formatUserRole = (role: UserRole) =>
+export const formatUserRole = (role: UserRole) =>
   userRoleOptions.find((option) => option.value === role)?.label ?? role;
 
-const formatAuditAction = (action: string) =>
+export const formatAuditAction = (action: string) =>
   action
     .split(".")
     .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
     .join(" ");
 
-const parseTagListInput = (value: string) =>
-  Array.from(
-    new Set(
-      value
-        .split(/[\n,]+/)
-        .map((tag) => tag.replace(/^#/, "").trim().toLowerCase())
-        .filter(Boolean)
-        .filter((tag) => tag.length <= 64 && !/[<>/]/.test(tag))
-    )
-  ).slice(0, 80);
+const dialogFocusableSelector = [
+  "a[href]",
+  "button:not([disabled])",
+  "input:not([disabled]):not([type='hidden'])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  "iframe",
+  "[tabindex]:not([tabindex='-1'])"
+].join(",");
 
-const csrfHeaderName = "x-csrf-token";
+const visibleDialogControls = (dialog: HTMLElement) =>
+  Array.from(dialog.querySelectorAll<HTMLElement>(dialogFocusableSelector)).filter(
+    (element) => element.getClientRects().length > 0 && element.getAttribute("aria-hidden") !== "true"
+  );
+
+const focusRouteDestination = () => {
+  const destination =
+    document.querySelector<HTMLElement>(".page-frame [data-route-focus]") ??
+    document.querySelector<HTMLElement>(".page-frame h1") ??
+    document.querySelector<HTMLElement>(".page-frame .content-main") ??
+    document.querySelector<HTMLElement>(".page-frame .feed-main");
+  if (!destination) {
+    return;
+  }
+  const previousTabIndex = destination.getAttribute("tabindex");
+  destination.setAttribute("tabindex", "-1");
+  destination.focus({ preventScroll: true });
+  destination.addEventListener(
+    "blur",
+    () => {
+      if (previousTabIndex === null) {
+        destination.removeAttribute("tabindex");
+      } else {
+        destination.setAttribute("tabindex", previousTabIndex);
+      }
+    },
+    { once: true }
+  );
+};
+
+const useDialogLifecycle = (
+  open: boolean,
+  dialogRef: RefObject<HTMLElement | null>,
+  onRequestClose: () => void,
+  closeDisabled = false,
+  preferOpenerAcrossRouteChange = false
+) => {
+  const onRequestCloseRef = useRef(onRequestClose);
+  const closeDisabledRef = useRef(closeDisabled);
+  onRequestCloseRef.current = onRequestClose;
+  closeDisabledRef.current = closeDisabled;
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+
+    const dialog = dialogRef.current;
+    const backdrop = dialog?.parentElement;
+    if (!dialog || !backdrop) {
+      return;
+    }
+
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const openedAtLocation = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    const previousOverflow = document.body.style.overflow;
+    const siblingStates = Array.from(backdrop.parentElement?.children ?? [])
+      .filter((element): element is HTMLElement => element instanceof HTMLElement && element !== backdrop)
+      .map((element) => ({
+        element,
+        inert: element.inert,
+        ariaHidden: element.getAttribute("aria-hidden")
+      }));
+
+    siblingStates.forEach(({ element }) => {
+      element.inert = true;
+      element.setAttribute("aria-hidden", "true");
+    });
+    document.body.style.overflow = "hidden";
+
+    const focusInitialControl = () => {
+      const preferred = dialog.querySelector<HTMLElement>("[data-dialog-initial-focus]");
+      const target = preferred ?? visibleDialogControls(dialog)[0] ?? dialog;
+      target.focus({ preventScroll: true });
+    };
+    const animationFrame = window.requestAnimationFrame(focusInitialControl);
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        if (!closeDisabledRef.current) {
+          event.preventDefault();
+          onRequestCloseRef.current();
+        }
+        return;
+      }
+      if (event.key !== "Tab") {
+        return;
+      }
+
+      const controls = visibleDialogControls(dialog);
+      if (controls.length === 0) {
+        event.preventDefault();
+        dialog.focus();
+        return;
+      }
+      const first = controls[0];
+      const last = controls[controls.length - 1];
+      if (event.shiftKey && (document.activeElement === first || document.activeElement === dialog)) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    const handleFocusIn = (event: FocusEvent) => {
+      if (!dialog.contains(event.target as Node)) {
+        focusInitialControl();
+      }
+    };
+
+    document.addEventListener("keydown", handleKeyDown);
+    document.addEventListener("focusin", handleFocusIn);
+    return () => {
+      window.cancelAnimationFrame(animationFrame);
+      document.removeEventListener("keydown", handleKeyDown);
+      document.removeEventListener("focusin", handleFocusIn);
+      document.body.style.overflow = previousOverflow;
+      siblingStates.forEach(({ element, inert, ariaHidden }) => {
+        element.inert = inert;
+        if (ariaHidden === null) {
+          element.removeAttribute("aria-hidden");
+        } else {
+          element.setAttribute("aria-hidden", ariaHidden);
+        }
+      });
+      const currentLocation = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      if (
+        opener?.isConnected &&
+        (currentLocation === openedAtLocation || preferOpenerAcrossRouteChange)
+      ) {
+        opener.focus({ preventScroll: true });
+      } else if (currentLocation !== openedAtLocation) {
+        window.requestAnimationFrame(focusRouteDestination);
+      }
+    };
+  }, [dialogRef, open, preferOpenerAcrossRouteChange]);
+};
+
+const useBeforeUnloadWarning = (active: boolean) => {
+  useEffect(() => {
+    if (!active) {
+      return;
+    }
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [active]);
+};
+
 const policyUpdatedDate = "June 7, 2026";
 
 const arrayBufferToBase64Url = (buffer: ArrayBuffer) => {
@@ -510,7 +759,7 @@ const passkeyAssertionPayload = (credential: PublicKeyCredential, rememberMe = f
   };
 };
 
-const matureAccessLabel = (matureAccess: MatureAccess | null) => {
+export const matureAccessLabel = (matureAccess: MatureAccess | null) => {
   if (!matureAccess) {
     return "Mature access is checking.";
   }
@@ -531,7 +780,7 @@ const matureAccessLabel = (matureAccess: MatureAccess | null) => {
   return "Mature content is off.";
 };
 
-const matureAccessShortLabel = (matureAccess: MatureAccess | null) => {
+export const matureAccessShortLabel = (matureAccess: MatureAccess | null) => {
   if (!matureAccess) {
     return "Checking";
   }
@@ -557,7 +806,7 @@ const isNovelSearchSuggestions = (
 const profileFeedbackTone = (message: string) =>
   /complete|could not|failed|not found|sign in|unable/i.test(message) ? "warning" : "success";
 
-function ProfileFeedbackNotice({ message }: { message: string }) {
+export function ProfileFeedbackNotice({ message }: { message: string }) {
   const tone = profileFeedbackTone(message);
   const Icon = tone === "success" ? Check : Flag;
 
@@ -571,7 +820,7 @@ function ProfileFeedbackNotice({ message }: { message: string }) {
   );
 }
 
-const matureRatingLabel = (rating: MatureRating) => {
+export const matureRatingLabel = (rating: MatureRating) => {
   if (rating === "adult") {
     return "Adult";
   }
@@ -587,54 +836,14 @@ const artworkVisibilityLabel = (visibility: ArtworkVisibility) =>
 const novelVisibilityLabel = (visibility: NovelVisibility) =>
   novelVisibilityOptions.find((option) => option.value === visibility)?.label ?? "Public";
 
-const slugifyNovelTocId = (value: string, fallbackIndex: number) =>
-  `sec_${value
-    .trim()
-    .toLowerCase()
-    .replace(/['"]/g, "")
-    .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, 40) || `section_${fallbackIndex + 1}`}`;
-
-const extractNovelToc = (content: string, format: NovelContentFormat) => {
-  if (format !== "markdown") {
-    return [] as NovelTocItem[];
-  }
-  return content
-    .split(/\r?\n/)
-    .map((line, index) => {
-      const match = /^(#{1,6})\s+(.+?)\s*$/.exec(line);
-      if (!match) {
-        return null;
-      }
-      return {
-        id: slugifyNovelTocId(match[2], index),
-        text: match[2],
-        level: match[1].length
-      } satisfies NovelTocItem;
-    })
-    .filter((item): item is NovelTocItem => Boolean(item));
-};
-
-const renderNovelMarkdown = (markdown: string) => {
-  const toc = extractNovelToc(markdown, "markdown");
-  const rendered = marked.parse(markdown, { breaks: true, gfm: true }) as string;
-  if (typeof window === "undefined") {
-    return DOMPurify.sanitize(rendered, { USE_PROFILES: { html: true } });
-  }
-  const parser = new window.DOMParser();
-  const doc = parser.parseFromString(rendered, "text/html");
-  const headings = Array.from(doc.querySelectorAll("h1, h2, h3, h4, h5, h6"));
-  headings.forEach((heading, index) => {
-    const tocItem = toc[index];
-    if (tocItem) {
-      heading.id = tocItem.id;
-    }
-  });
-  return DOMPurify.sanitize(doc.body.innerHTML, { USE_PROFILES: { html: true } });
-};
-
-const estimateReadMinutes = (wordCount: number) => Math.max(1, Math.ceil(wordCount / 200));
+const renderLegacyNovelMarkdown = (markdown: string) =>
+  markdown
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;")
+    .replace(/\r?\n/g, "<br />");
 
 type ViewMode =
   | "illustrations"
@@ -675,6 +884,23 @@ const novelSectionSlugs = [
 type NovelSection = (typeof novelSectionSlugs)[number];
 const novelSectionSlugSet = new Set<string>(novelSectionSlugs);
 const authRequiredNovelSections = new Set<NovelSection>(["following", "tags", "bookmarks"]);
+const novelHubSections = new Set<NovelSection>(
+  novelSectionSlugs.filter((section) => section !== "terms" && section !== "privacy")
+);
+const novelRankingSections = new Set<NovelSection>([
+  "home",
+  "following",
+  "novels",
+  "rankings",
+  "bookmarks"
+]);
+const novelActivitySections = new Set<NovelSection>([
+  "home",
+  "following",
+  "novels",
+  "bookmarks"
+]);
+const novelReadingProgressSections = new Set<NovelSection>(["home", "following"]);
 const novelSectionRequiresAuth = (section: NovelSection) => authRequiredNovelSections.has(section);
 const novelSectionAuthNotice = (section: NovelSection) => {
   if (section === "following") {
@@ -713,16 +939,6 @@ const securityApprovalActionLabels: Record<SecurityApprovalAction, string> = {
 };
 type AuthMode = "login" | "register";
 type AuthFlow = "auth" | "resetRequest" | "resetConfirm" | "mfa";
-type TurnstileAction =
-  | AuthMode
-  | "resend"
-  | "upload"
-  | "comment"
-  | "report"
-  | "email-confirm"
-  | "discord-confirm"
-  | "password-reset"
-  | "password-reset-confirm";
 type ArtworkEditInput = {
   title: string;
   caption: string;
@@ -750,6 +966,45 @@ type NovelImportInput = {
   visibility: NovelVisibility;
   coverColor: string;
 };
+
+const emptyNovelInput = (): NovelEditInput => ({
+  title: "",
+  content: "",
+  description: "",
+  tags: "original",
+  matureRating: "general",
+  visibility: "public",
+  isDraft: false,
+  coverColor: "#fa9ebc",
+  contentFormat: "markdown",
+  seriesId: null,
+  chapterNumber: null
+});
+
+const novelInputFrom = (novel: Novel | null): NovelEditInput =>
+  novel
+    ? {
+        title: novel.title,
+        content: novel.body,
+        description: novel.description,
+        tags: novel.tags.join(", "),
+        matureRating: novel.matureRating,
+        visibility: novel.visibility,
+        isDraft: novel.isDraft,
+        coverColor: novel.coverColor,
+        contentFormat: novel.contentFormat,
+        seriesId: novel.seriesId,
+        chapterNumber: novel.chapterNumber
+      }
+    : emptyNovelInput();
+
+const emptyNovelImportInput = (): NovelImportInput => ({
+  title: "",
+  tags: "imported",
+  matureRating: "general",
+  visibility: "private",
+  coverColor: "#fa9ebc"
+});
 type ReadingListSettingsInput = {
   title: string;
   description: string;
@@ -784,7 +1039,7 @@ type RouteState = {
   tag: string;
   sort: SortMode;
 };
-type RouteContext = "illustrations" | "novels";
+export type RouteContext = "illustrations" | "novels";
 
 const routeState = (
   view: ViewMode,
@@ -947,7 +1202,8 @@ const getInitialRoute = (): RouteState => {
 function App() {
   const initialRoute = useMemo(getInitialRoute, []);
   const [gallery, setGallery] = useState<GalleryResponse | null>(null);
-  const [rankingData, setRankingData] = useState<RankingResponse | null>(null);
+  const [galleryLoading, setGalleryLoading] = useState(true);
+  const [galleryError, setGalleryError] = useState("");
   const [rankingPeriod, setRankingPeriod] = useState<RankingPeriod>("daily");
   const [novelRankingData, setNovelRankingData] = useState<NovelRankingResponse | null>(null);
   const [novelRankingPeriod, setNovelRankingPeriod] = useState<RankingPeriod>("daily");
@@ -1003,6 +1259,8 @@ function App() {
   >(null);
   const [searchSuggestionsOpen, setSearchSuggestionsOpen] = useState(false);
   const [searchSuggestionsLoading, setSearchSuggestionsLoading] = useState(false);
+  const [searchSuggestionsError, setSearchSuggestionsError] = useState("");
+  const [activeSearchSuggestionIndex, setActiveSearchSuggestionIndex] = useState(-1);
   const [activeTag, setActiveTag] = useState("");
   const [illustrationMatureFilter, setIllustrationMatureFilter] = useState<MatureFilter>("all");
   const [novelMatureFilter, setNovelMatureFilter] = useState<MatureFilter>("all");
@@ -1010,10 +1268,16 @@ function App() {
   const [novelSortMode, setNovelSortMode] = useState<NovelSortMode>("newest");
   const [selectedArtwork, setSelectedArtwork] = useState<Artwork | null>(null);
   const [artworkDetail, setArtworkDetail] = useState<ArtworkResponse | null>(null);
+  const [artworkDetailError, setArtworkDetailError] = useState("");
+  const [artworkDetailRevision, setArtworkDetailRevision] = useState(0);
   const [novelsData, setNovelsData] = useState<NovelListResponse | null>(null);
+  const [novelsLoading, setNovelsLoading] = useState(initialRoute.view === "novels");
+  const [novelsError, setNovelsError] = useState("");
   const [followedNovelsData, setFollowedNovelsData] = useState<NovelListResponse | null>(null);
   const [novelDetail, setNovelDetail] = useState<NovelResponse | null>(null);
   const [novelLoading, setNovelLoading] = useState(false);
+  const [novelDetailError, setNovelDetailError] = useState("");
+  const [novelDetailRevision, setNovelDetailRevision] = useState(0);
   const [novelFormOpen, setNovelFormOpen] = useState(false);
   const [novelFormMode, setNovelFormMode] = useState<"create" | "edit">("create");
   const [novelFormNovel, setNovelFormNovel] = useState<Novel | null>(null);
@@ -1027,15 +1291,35 @@ function App() {
   const [postAuthSort, setPostAuthSort] = useState<SortMode | null>(null);
   const [postAuthNovelSection, setPostAuthNovelSection] = useState<NovelSection | null>(null);
   const [galleryLoadingMore, setGalleryLoadingMore] = useState(false);
+  const [galleryLoadMoreError, setGalleryLoadMoreError] = useState("");
   const [contentAccessRevision, setContentAccessRevision] = useState(0);
   const authOpeningRef = useRef(false);
+  const leftMenuRef = useRef<HTMLElement | null>(null);
+  const searchSuggestionsRef = useRef<HTMLDivElement | null>(null);
+  const preserveRoutePositionRef = useRef(false);
+  const selectedArtworkRef = useRef<Artwork | null>(selectedArtwork);
+  selectedArtworkRef.current = selectedArtwork;
+  const currentRoutePath = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+  const currentRouteKey = `${currentRoutePath}|${view}`;
+  const previousRoutePathRef = useRef(currentRouteKey);
   const isNovelSection = routeContext === "novels";
   const isIllustrationsSection = view === "illustrations" || view === "artwork";
-  const isIllustrationHome = view === "illustrations" && sort === "latest";
-  const showHeaderComposeButton = !isNovelSection || view === "novel";
+  const isNovelHubView = view === "novels" && novelHubSections.has(routeNovelSection);
+  const shouldLoadNovelRankings =
+    view === "novels" && novelRankingSections.has(routeNovelSection);
+  const shouldLoadActivity =
+    view === "novels" && novelActivitySections.has(routeNovelSection);
+  const shouldLoadFollowedNovels =
+    view === "novels" && routeNovelSection === "following";
+  const shouldLoadReadingProgress =
+    view === "novels" && novelReadingProgressSections.has(routeNovelSection);
+
+  useEffect(() => {
+    setApiCsrfToken(csrfToken);
+  }, [csrfToken]);
 
   const refreshAuthSession = useCallback(async () => {
-    const response = await fetch("/api/auth/session", { credentials: "include" });
+    const response = await apiFetch("/api/auth/session", { credentials: "include" });
     const session = await readJsonResponse<AuthSessionResponse>(
       response,
       "Auth session could not be loaded."
@@ -1084,6 +1368,9 @@ function App() {
   const novelsUrl = useMemo(() => `/api/novels?${novelParams.toString()}`, [novelParams]);
 
   useEffect(() => {
+    if (!authReady) {
+      return;
+    }
     const searchContext = isNovelSection ? "novels" : "illustrations";
     const search = (searchContext === "novels" ? novelQuery : illustrationQuery).trim();
 
@@ -1091,23 +1378,26 @@ function App() {
       setSearchSuggestions(null);
       setSearchSuggestionsLoading(false);
       setSearchSuggestionsOpen(false);
+      setSearchSuggestionsError("");
       return;
     }
 
     if (search.length < 2) {
       setSearchSuggestions(null);
       setSearchSuggestionsLoading(false);
+      setSearchSuggestionsError("");
       return;
     }
 
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
       setSearchSuggestionsLoading(true);
+      setSearchSuggestionsError("");
       const endpoint =
         searchContext === "novels"
           ? "/api/novels/search/suggestions"
           : "/api/search/suggestions";
-      fetch(`${endpoint}?q=${encodeURIComponent(search)}&limit=5`, {
+      apiFetch(`${endpoint}?q=${encodeURIComponent(search)}&limit=5`, {
         credentials: "include",
         signal: controller.signal
       })
@@ -1125,6 +1415,7 @@ function App() {
         })
         .then((payload) => {
           setSearchSuggestions(payload);
+          setSearchSuggestionsError("");
         })
         .catch((error: unknown) => {
           if (error instanceof DOMException && error.name === "AbortError") {
@@ -1132,6 +1423,9 @@ function App() {
           }
           console.error("Unable to load search suggestions", error);
           setSearchSuggestions(null);
+          setSearchSuggestionsError(
+            error instanceof Error ? error.message : "Search suggestions could not be loaded."
+          );
         })
         .finally(() => {
           if (!controller.signal.aborted) {
@@ -1144,75 +1438,157 @@ function App() {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [contentAccessRevision, currentUser?.id, illustrationQuery, isNovelSection, novelQuery, routeContext]);
+  }, [
+    authReady,
+    contentAccessRevision,
+    currentUser?.id,
+    illustrationQuery,
+    isNovelSection,
+    novelQuery,
+    routeContext
+  ]);
 
   useEffect(() => {
-    if (!isIllustrationsSection) {
+    if (!authReady || !isIllustrationsSection) {
       return;
     }
 
-    let cancelled = false;
+    const controller = new AbortController();
+    setGalleryLoading(true);
+    setGalleryError("");
+    setGalleryLoadMoreError("");
+    setGallery(null);
 
-    fetch(galleryUrl, { credentials: "include" })
-      .then((response) => readJsonResponse<GalleryResponse>(response, "Gallery could not be loaded."))
-      .then((nextGallery) => {
-        if (!cancelled) {
-          setGallery(nextGallery);
-        }
-      })
-      .catch((error: unknown) => {
-        console.error("Unable to load gallery", error);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [contentAccessRevision, currentUser?.id, galleryUrl, isIllustrationsSection]);
-
-  useEffect(() => {
-    if (view !== "novels") {
-      return;
-    }
-
-    let cancelled = false;
-    fetch(novelsUrl, { credentials: "include" })
-      .then(async (response) => {
-        const payload = await readJsonResponse<NovelListResponse | { message?: string }>(
-          response,
-          "Works could not be loaded."
-        );
-        if (!response.ok || !("novels" in payload)) {
-          throw new Error(
-            ("message" in payload ? payload.message : undefined) ?? "Works could not be loaded."
+    const loadGallery = () => {
+      apiFetch(galleryUrl, { credentials: "include", signal: controller.signal })
+        .then(async (response) => {
+          const payload = await readJsonResponse<GalleryResponse | { message?: string }>(
+            response,
+            "Gallery could not be loaded."
           );
-        }
-        return payload;
-      })
-      .then((payload) => {
-        if (!cancelled) {
-          setNovelsData(payload);
-        }
-      })
-      .catch((error: unknown) => {
-        if (!cancelled) {
-          setNovelsData(null);
-        }
-        console.error("Unable to load novels", error);
-      });
+          if (!response.ok || !("artworks" in payload)) {
+            throw new Error(
+              ("message" in payload ? payload.message : undefined) ?? "Gallery could not be loaded."
+            );
+          }
+          return payload;
+        })
+        .then((nextGallery) => {
+          if (!controller.signal.aborted) {
+            setGallery(nextGallery);
+          }
+        })
+        .catch((error: unknown) => {
+          if (controller.signal.aborted) {
+            return;
+          }
+          setGalleryError(
+            error instanceof Error ? error.message : "Gallery could not be loaded."
+          );
+          console.error("Unable to load gallery", error);
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) {
+            setGalleryLoading(false);
+          }
+        });
+    };
+
+    const timer = illustrationQuery.trim()
+      ? window.setTimeout(loadGallery, 180)
+      : null;
+    if (timer === null) {
+      loadGallery();
+    }
 
     return () => {
-      cancelled = true;
+      if (timer !== null) {
+        window.clearTimeout(timer);
+      }
+      controller.abort();
     };
-  }, [contentAccessRevision, currentUser?.id, novelsUrl, view]);
+  }, [
+    authReady,
+    contentAccessRevision,
+    currentUser?.id,
+    galleryUrl,
+    illustrationQuery,
+    isIllustrationsSection
+  ]);
 
   useEffect(() => {
-    if (!currentUser || !isNovelSection) {
+    if (!authReady || !isNovelHubView) {
+      return;
+    }
+
+    const controller = new AbortController();
+    setNovelsLoading(true);
+    setNovelsError("");
+    const loadNovels = () => {
+      apiFetch(novelsUrl, { credentials: "include", signal: controller.signal })
+        .then(async (response) => {
+          const payload = await readJsonResponse<NovelListResponse | { message?: string }>(
+            response,
+            "Works could not be loaded."
+          );
+          if (!response.ok || !("novels" in payload)) {
+            throw new Error(
+              ("message" in payload ? payload.message : undefined) ?? "Works could not be loaded."
+            );
+          }
+          return payload;
+        })
+        .then((payload) => {
+          if (!controller.signal.aborted) {
+            setNovelsData(payload);
+          }
+        })
+        .catch((error: unknown) => {
+          if (controller.signal.aborted) {
+            return;
+          }
+          setNovelsData(null);
+          setNovelsError(error instanceof Error ? error.message : "Works could not be loaded.");
+          console.error("Unable to load novels", error);
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) {
+            setNovelsLoading(false);
+          }
+        });
+    };
+
+    const timer = novelQuery.trim() ? window.setTimeout(loadNovels, 180) : null;
+    if (timer === null) {
+      loadNovels();
+    }
+
+    return () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+      }
+      controller.abort();
+    };
+  }, [
+    authReady,
+    contentAccessRevision,
+    currentUser?.id,
+    isNovelHubView,
+    novelQuery,
+    novelsUrl
+  ]);
+
+  useEffect(() => {
+    if (!authReady || !currentUser || !shouldLoadFollowedNovels) {
       setFollowedNovelsData(null);
       return;
     }
 
-    let cancelled = false;
-    fetch("/api/novels/feed?limit=24", { credentials: "include" })
+    const controller = new AbortController();
+    apiFetch("/api/novels/feed?limit=24", {
+      credentials: "include",
+      signal: controller.signal
+    })
       .then(async (response) => {
         const payload = await readJsonResponse<NovelListResponse | { message?: string }>(
           response,
@@ -1227,54 +1603,33 @@ function App() {
         return payload;
       })
       .then((payload) => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setFollowedNovelsData(payload);
         }
       })
       .catch((error: unknown) => {
-        if (!cancelled) {
-          setFollowedNovelsData(null);
+        if (controller.signal.aborted) {
+          return;
         }
+        setFollowedNovelsData(null);
         console.error("Unable to load followed novels", error);
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [contentAccessRevision, currentUser?.id, isNovelSection]);
+  }, [authReady, contentAccessRevision, currentUser?.id, shouldLoadFollowedNovels]);
 
   useEffect(() => {
-    if (!isIllustrationsSection && view !== "rankings") {
+    if (!authReady || !shouldLoadNovelRankings) {
       return;
     }
 
-    let cancelled = false;
+    const controller = new AbortController();
 
-    fetch(`/api/rankings?period=${rankingPeriod}&limit=8`, { credentials: "include" })
-      .then((response) => readJsonResponse<RankingResponse>(response, "Rankings could not be loaded."))
-      .then((payload) => {
-        if (!cancelled) {
-          setRankingData(payload);
-        }
-      })
-      .catch((error: unknown) => {
-        console.error("Unable to load rankings", error);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [contentAccessRevision, currentUser?.id, isIllustrationsSection, rankingPeriod, view]);
-
-  useEffect(() => {
-    if (!isNovelSection && !isIllustrationHome) {
-      return;
-    }
-
-    let cancelled = false;
-
-    fetch(`/api/novels/rankings?period=${novelRankingPeriod}&limit=12`, {
-      credentials: "include"
+    apiFetch(`/api/novels/rankings?period=${novelRankingPeriod}&limit=12`, {
+      credentials: "include",
+      signal: controller.signal
     })
       .then(async (response) => {
         const payload = await readJsonResponse<NovelRankingResponse | { message?: string }>(
@@ -1290,30 +1645,40 @@ function App() {
         return payload;
       })
       .then((payload) => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setNovelRankingData(payload);
         }
       })
       .catch((error: unknown) => {
-        if (!cancelled) {
-          setNovelRankingData(null);
+        if (controller.signal.aborted) {
+          return;
         }
+        setNovelRankingData(null);
         console.error("Unable to load novel rankings", error);
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [contentAccessRevision, currentUser?.id, isIllustrationHome, isNovelSection, novelRankingPeriod]);
+  }, [
+    authReady,
+    contentAccessRevision,
+    currentUser?.id,
+    novelRankingPeriod,
+    shouldLoadNovelRankings
+  ]);
 
   useEffect(() => {
-    if (!currentUser || !isNovelSection) {
+    if (!authReady || !currentUser || !shouldLoadReadingProgress) {
       setReadingProgressData(null);
       return;
     }
 
-    let cancelled = false;
-    fetch("/api/novels/reading-progress?limit=8", { credentials: "include" })
+    const controller = new AbortController();
+    apiFetch("/api/novels/reading-progress?limit=8", {
+      credentials: "include",
+      signal: controller.signal
+    })
       .then(async (response) => {
         const payload = await readJsonResponse<ReadingProgressResponse | { message?: string }>(
           response,
@@ -1328,27 +1693,35 @@ function App() {
         return payload;
       })
       .then((payload) => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setReadingProgressData(payload);
         }
       })
       .catch((error: unknown) => {
-        if (!cancelled) {
-          setReadingProgressData(null);
+        if (controller.signal.aborted) {
+          return;
         }
+        setReadingProgressData(null);
         console.error("Unable to load reading progress", error);
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [contentAccessRevision, currentUser?.id, isNovelSection]);
+  }, [authReady, contentAccessRevision, currentUser?.id, shouldLoadReadingProgress]);
 
   useEffect(() => {
-    let cancelled = false;
+    if (!authReady || !shouldLoadActivity) {
+      setActivityData(null);
+      return;
+    }
+    const controller = new AbortController();
     const scope = currentUser ? "following" : "global";
 
-    fetch(`/api/activity?scope=${scope}&limit=8`, { credentials: "include" })
+    apiFetch(`/api/activity?scope=${scope}&limit=8`, {
+      credentials: "include",
+      signal: controller.signal
+    })
       .then(async (response) => {
         const payload = await readJsonResponse<ActivityResponse | { message?: string }>(
           response,
@@ -1365,48 +1738,44 @@ function App() {
         return payload;
       })
       .then((payload) => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setActivityData(payload);
         }
       })
       .catch((error: unknown) => {
-        if (!cancelled) {
-          setActivityData(null);
+        if (controller.signal.aborted) {
+          return;
         }
+        setActivityData(null);
         console.error("Unable to load activity", error);
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [contentAccessRevision, currentUser?.id]);
+  }, [authReady, contentAccessRevision, currentUser?.id, shouldLoadActivity]);
 
   useEffect(() => {
     let cancelled = false;
 
-    fetch("/api/auth/config")
-      .then(async (response) => {
-        const config = await readJsonResponse<AuthConfigResponse>(
-          response,
-          "Auth config could not be loaded."
-        );
-        if (!response.ok) {
-          throw new Error("Auth config could not be loaded.");
+    apiRequest<AuthBootstrapResponse>(
+      "/api/auth/bootstrap",
+      {},
+      "Authentication could not be initialized."
+    )
+      .then((bootstrap) => {
+        if (cancelled) {
+          return;
         }
-        return config;
-      })
-      .then((config) => {
-        if (!cancelled) {
-          setAuthConfig(config);
-        }
+        setCurrentUser(bootstrap.user);
+        setCsrfToken(bootstrap.csrfToken ?? "");
+        setAuthConfig({
+          turnstileSiteKey: bootstrap.turnstileSiteKey,
+          discordEnabled: bootstrap.discordEnabled
+        });
       })
       .catch((error: unknown) => {
-        console.error("Unable to load auth config", error);
-      });
-
-    refreshAuthSession()
-      .catch((error: unknown) => {
-        console.error("Unable to load auth session", error);
+        console.error("Unable to initialize authentication", error);
       })
       .finally(() => {
         if (!cancelled) {
@@ -1493,7 +1862,7 @@ function App() {
       setNotifications(null);
       return;
     }
-    const response = await fetch("/api/notifications", { credentials: "include" });
+    const response = await apiFetch("/api/notifications", { credentials: "include" });
     const payload = (await response.json()) as NotificationsResponse | { message?: string };
     if (!response.ok) {
       const message =
@@ -1513,7 +1882,7 @@ function App() {
       setTagSubscriptions(null);
       return;
     }
-    const response = await fetch("/api/tags/subscriptions", { credentials: "include" });
+    const response = await apiFetch("/api/tags/subscriptions", { credentials: "include" });
     const payload = (await response.json()) as TagSubscriptionsResponse | { message?: string };
     if (!response.ok) {
       const message =
@@ -1533,7 +1902,7 @@ function App() {
       setCollections(null);
       return;
     }
-    const response = await fetch("/api/collections", { credentials: "include" });
+    const response = await apiFetch("/api/collections", { credentials: "include" });
     const payload = (await response.json()) as CollectionsResponse | { message?: string };
     if (!response.ok) {
       const message =
@@ -1553,7 +1922,7 @@ function App() {
       setSeriesList(null);
       return;
     }
-    const response = await fetch("/api/series", { credentials: "include" });
+    const response = await apiFetch("/api/series", { credentials: "include" });
     const payload = (await response.json()) as ArtworkSeriesListResponse | { message?: string };
     if (!response.ok) {
       const message =
@@ -1573,7 +1942,7 @@ function App() {
       setReadingLists(null);
       return;
     }
-    const response = await fetch("/api/reading-lists", { credentials: "include" });
+    const response = await apiFetch("/api/reading-lists", { credentials: "include" });
     const payload = (await response.json()) as ReadingListsResponse | { message?: string };
     if (!response.ok) {
       const message =
@@ -1593,7 +1962,7 @@ function App() {
       setNovelSeriesList(null);
       return;
     }
-    const response = await fetch("/api/novel-series", { credentials: "include" });
+    const response = await apiFetch("/api/novel-series", { credentials: "include" });
     const payload = (await response.json()) as NovelSeriesListResponse | { message?: string };
     if (!response.ok) {
       const message =
@@ -1613,7 +1982,7 @@ function App() {
       setAdminAuditLog(null);
       return;
     }
-    const response = await fetch("/api/admin/audit-log?limit=30", { credentials: "include" });
+    const response = await apiFetch("/api/admin/audit-log?limit=30", { credentials: "include" });
     const payload = (await response.json()) as AdminAuditLogResponse | { message?: string };
     if (!response.ok || !("entries" in payload)) {
       throw new Error(
@@ -1634,7 +2003,7 @@ function App() {
       reason: adminReportReason,
       limit: String(adminReportLimit)
     });
-    const response = await fetch(`/api/admin/reports?${params.toString()}`, {
+    const response = await apiFetch(`/api/admin/reports?${params.toString()}`, {
       credentials: "include"
     });
     const payload = (await response.json()) as AdminReportsResponse | { message?: string };
@@ -1665,7 +2034,7 @@ function App() {
     if (query) {
       params.set("q", query);
     }
-    const response = await fetch(`/api/admin/users?${params.toString()}`, {
+    const response = await apiFetch(`/api/admin/users?${params.toString()}`, {
       credentials: "include"
     });
     const payload = (await response.json()) as AdminUsersResponse | { message?: string };
@@ -1682,7 +2051,7 @@ function App() {
       setAdminArtworkReviews(null);
       return;
     }
-    const response = await fetch("/api/admin/artwork-reviews?limit=40", {
+    const response = await apiFetch("/api/admin/artwork-reviews?limit=40", {
       credentials: "include"
     });
     const payload = (await response.json()) as AdminArtworkReviewsResponse | { message?: string };
@@ -1776,15 +2145,14 @@ function App() {
       return;
     }
 
-    fetch("/api/health")
-      .then((response) => response.json() as Promise<HealthResponse>)
+    apiRequest<HealthResponse>("/api/health", {}, "Unable to load health state.")
       .then(setHealth)
       .catch((error: unknown) => {
         console.error("Unable to load health state", error);
       });
 
     if (canAdminister) {
-      fetch("/api/admin/stats", { credentials: "include" })
+      apiFetch("/api/admin/stats", { credentials: "include" })
         .then(async (response) => {
           const payload = (await response.json()) as AdminStatsResponse | { message?: string };
           if (!response.ok) {
@@ -1822,7 +2190,7 @@ function App() {
     });
 
     if (canAdminister) {
-      fetch("/api/admin/tags", { credentials: "include" })
+      apiFetch("/api/admin/tags", { credentials: "include" })
         .then(async (response) => {
           const payload = (await response.json()) as AdminTagsResponse | { message?: string };
           if (!response.ok) {
@@ -1865,6 +2233,9 @@ function App() {
   useEffect(() => {
     const handleRouteChange = () => {
       const route = getInitialRoute();
+      if (selectedArtworkRef.current) {
+        preserveRoutePositionRef.current = true;
+      }
       setView(route.view);
       setRouteContext(route.routeContext);
       setProfileUsername(route.username);
@@ -1887,6 +2258,31 @@ function App() {
       window.removeEventListener("popstate", handleRouteChange);
     };
   }, []);
+
+  useEffect(() => {
+    if (previousRoutePathRef.current === currentRouteKey) {
+      return;
+    }
+    previousRoutePathRef.current = currentRouteKey;
+    if (preserveRoutePositionRef.current) {
+      preserveRoutePositionRef.current = false;
+      return;
+    }
+    const frame = window.requestAnimationFrame(() => {
+      window.scrollTo({ top: 0, left: 0, behavior: "auto" });
+      focusRouteDestination();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [currentRouteKey]);
+
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(() => {
+      leftMenuRef.current
+        ?.querySelector<HTMLElement>(".menu-item.is-active")
+        ?.scrollIntoView({ block: "nearest", inline: "center" });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [currentUser?.id, profileUsername, routeContext, routeNovelSection, sort, view]);
 
   useEffect(() => {
     if (!authReady || currentUser || view !== "novels" || !novelSectionRequiresAuth(routeNovelSection)) {
@@ -1922,12 +2318,17 @@ function App() {
 
   useEffect(() => {
     if (!routeArtworkId) {
+      setArtworkDetailError("");
       return;
     }
 
-    let cancelled = false;
+    const controller = new AbortController();
     setDetailLoading(true);
-    fetch(`/api/artworks/${encodeURIComponent(routeArtworkId)}`)
+    setArtworkDetail(null);
+    setArtworkDetailError("");
+    apiFetch(`/api/artworks/${encodeURIComponent(routeArtworkId)}`, {
+      signal: controller.signal
+    })
       .then(async (response) => {
         const payload = await readJsonResponse<ArtworkResponse | { message?: string }>(
           response,
@@ -1946,37 +2347,46 @@ function App() {
         return payload;
       })
       .then((detail) => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setArtworkDetail(detail);
+          setArtworkDetailError("");
         }
       })
       .catch((error: unknown) => {
-        if (!cancelled) {
-          setAuthNotice(error instanceof Error ? error.message : "Artwork could not be loaded.");
-          setSelectedArtwork(null);
-          setArtworkDetail(null);
+        if (controller.signal.aborted) {
+          return;
         }
+        setArtworkDetailError(
+          error instanceof Error ? error.message : "Artwork could not be loaded."
+        );
+        setArtworkDetail(null);
       })
       .finally(() => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setDetailLoading(false);
         }
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [routeArtworkId]);
+  }, [artworkDetailRevision, routeArtworkId]);
 
   useEffect(() => {
     if (!routeNovelId) {
       setNovelDetail(null);
+      setNovelDetailError("");
       return;
     }
 
-    let cancelled = false;
+    const controller = new AbortController();
     setNovelLoading(true);
-    fetch(`/api/novels/${encodeURIComponent(routeNovelId)}`, { credentials: "include" })
+    setNovelDetail(null);
+    setNovelDetailError("");
+    apiFetch(`/api/novels/${encodeURIComponent(routeNovelId)}`, {
+      credentials: "include",
+      signal: controller.signal
+    })
       .then(async (response) => {
         const payload = await readJsonResponse<NovelResponse | { message?: string }>(
           response,
@@ -1990,26 +2400,30 @@ function App() {
         return payload;
       })
       .then((detail) => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setNovelDetail(detail);
+          setNovelDetailError("");
         }
       })
       .catch((error: unknown) => {
-        if (!cancelled) {
-          setAuthNotice(error instanceof Error ? error.message : "Work could not be loaded.");
-          setNovelDetail(null);
+        if (controller.signal.aborted) {
+          return;
         }
+        setNovelDetailError(
+          error instanceof Error ? error.message : "Work could not be loaded."
+        );
+        setNovelDetail(null);
       })
       .finally(() => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setNovelLoading(false);
         }
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [routeNovelId]);
+  }, [novelDetailRevision, routeNovelId]);
 
   useEffect(() => {
     if (!selectedArtwork) {
@@ -2022,9 +2436,9 @@ function App() {
       return;
     }
 
-    let cancelled = false;
+    const controller = new AbortController();
     setDetailLoading(true);
-    fetch(`/api/artworks/${selectedArtwork.id}`)
+    apiFetch(`/api/artworks/${selectedArtwork.id}`, { signal: controller.signal })
       .then(async (response) => {
         const payload = await readJsonResponse<ArtworkResponse | { message?: string }>(
           response,
@@ -2038,42 +2452,38 @@ function App() {
         return payload;
       })
       .then((detail) => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setArtworkDetail(detail);
         }
       })
       .catch((error: unknown) => {
+        if (controller.signal.aborted) {
+          return;
+        }
         console.error("Unable to load artwork detail", error);
       })
       .finally(() => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setDetailLoading(false);
         }
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [routeArtworkId, selectedArtwork]);
 
   const artworks = gallery?.artworks ?? [];
-  const prominentTags = gallery?.tags.slice(0, 12) ?? [];
+  const prominentTags = (gallery?.tags ?? []).slice(0, 12);
   const subscribedTagSet = useMemo(
     () => new Set((tagSubscriptions?.tags ?? []).map((tag) => tag.toLowerCase())),
     [tagSubscriptions]
   );
-  const rankingItems =
-    rankingData?.rankings ??
-    [...artworks]
-      .sort((left, right) => right.likeCount - left.likeCount)
-      .slice(0, 8)
-      .map((artwork) => ({ artwork, score: artwork.likeCount }));
   const recommendedIllustrationCreators = [
     ...new Map(
       [
         ...(gallery?.creators ?? []),
-        ...artworks.map((artwork) => artwork.creator),
-        ...rankingItems.map((item) => item.artwork.creator)
+        ...artworks.map((artwork) => artwork.creator)
       ].map((creator) => [creator.id, creator])
     ).values()
   ];
@@ -2095,11 +2505,7 @@ function App() {
   const followedNovelCreatorIds = new Set(followedNovelCreators.map((creator) => creator.id));
   const followedNovels =
     followedNovelsData?.novels ?? novels.filter((novel) => followedNovelCreatorIds.has(novel.creator.id));
-  const novelRankingNovels =
-    novelRankingData?.rankings.map((item) => item.novel) ??
-    [...novels]
-      .sort((left, right) => right.likeCount - left.likeCount || right.viewCount - left.viewCount)
-      .slice(0, 8);
+  const novelRankingNovels = novelRankingData?.rankings.map((item) => item.novel) ?? [];
   const bookmarkedNovels = novels.filter((novel) => novel.bookmarked);
   const continueReadingItems = readingProgressData?.progress ?? [];
   const novelCollections = readingLists?.readingLists ?? [];
@@ -2111,7 +2517,7 @@ function App() {
     novels: "All works",
     rankings: "Rankings",
     bookmarks: "Bookmarks",
-    collections: "Collections",
+    collections: "My shelves",
     terms: "Terms",
     privacy: "Privacy"
   };
@@ -2123,9 +2529,9 @@ function App() {
     creators: "Authors publishing across NEHub.",
     tags: "Browse the labels shaping the current fiction feed.",
     novels: "The complete readable shelf currently loaded from NEHub.",
-    rankings: "A quick ranking view built from the current feed.",
+    rankings: "Engagement rankings for novels published in the selected period.",
     bookmarks: "A dedicated home for saved fiction once bookmarks are supported.",
-    collections: "A dedicated home for grouped fiction once collections are supported.",
+    collections: "Your saved reading shelves and the novels grouped inside them.",
     terms: "Read the terms without leaving this section.",
     privacy: "Read the privacy policy without leaving this section."
   };
@@ -2138,14 +2544,14 @@ function App() {
       ? "Followed tag works"
       : isFollowingView
         ? "Following illustrations"
-        : "Recommended illustrations";
+        : "Latest illustrations";
   const feedMeta = isBookmarksView
     ? `${formatCount(artworks.length)} saved ${artworks.length === 1 ? "work" : "works"}`
     : isSubscriptionsView
       ? `${formatCount(tagSubscriptions?.tags.length ?? 0)} followed tags`
       : isFollowingView
         ? `${formatCount(artworks.length)} works from ${formatCount(followedIllustrationCreators.length)} followed creators`
-        : `${formatCount(totalLikes)} likes across ${formatCount(totalViews)} views`;
+        : `${formatCount(gallery?.totalCount ?? artworks.length)} community works ready to explore`;
   const accountNotice = dashboardMessage || authNotice;
   const hasEmailVerificationNotice = Boolean(currentUser && !currentUser.emailVerified);
   const hasAccountNotice =
@@ -2177,6 +2583,9 @@ function App() {
     tag = "",
     nextRouteContext: "illustrations" | "novels" = path.startsWith("/novels") ? "novels" : "illustrations"
   ) => {
+    setSelectedArtwork(null);
+    setArtworkDetail(null);
+    setNovelDetail(null);
     setView(nextView);
     setRouteContext(nextRouteContext);
     setProfileUsername(username);
@@ -2431,6 +2840,7 @@ function App() {
   };
 
   const openArtwork = (artwork: Artwork) => {
+    preserveRoutePositionRef.current = true;
     setSelectedArtwork(artwork);
     setRouteArtworkId(artwork.id);
     setRouteNovelId("");
@@ -2489,6 +2899,7 @@ function App() {
   };
 
   const openSuggestedTag = (tag: string) => {
+    setActiveSearchSuggestionIndex(-1);
     if (isNovelSection) {
       setNovelQuery("");
       setActiveNovelTag(tag);
@@ -2502,6 +2913,7 @@ function App() {
   };
 
   const openSuggestedCreator = (username: string) => {
+    setActiveSearchSuggestionIndex(-1);
     if (isNovelSection) {
       setNovelQuery(`@${username}`);
     } else {
@@ -2512,23 +2924,31 @@ function App() {
   };
 
   const openSuggestedArtwork = (artwork: SearchSuggestionsResponse["artworks"][number]) => {
+    setActiveSearchSuggestionIndex(-1);
     setIllustrationQuery(artwork.title);
     setSearchSuggestionsOpen(false);
     openArtworkById(artwork.id);
   };
 
   const openSuggestedNovel = (novel: NovelSearchSuggestionsResponse["novels"][number]) => {
+    setActiveSearchSuggestionIndex(-1);
     setNovelQuery(novel.title);
     setSearchSuggestionsOpen(false);
     openNovel(novel.id);
   };
 
   const closeArtwork = () => {
+    const closingQuickView = selectedArtworkRef.current !== null;
+    preserveRoutePositionRef.current = closingQuickView;
     setSelectedArtwork(null);
     setArtworkDetail(null);
     setRouteArtworkId("");
     if (window.location.pathname.startsWith("/artworks/")) {
-      pushRoute("/", "illustrations");
+      if (closingQuickView) {
+        window.history.back();
+      } else {
+        showIllustrations("latest");
+      }
     }
   };
 
@@ -2608,7 +3028,7 @@ function App() {
   };
 
   const handleLogout = async () => {
-    const response = await fetch("/api/auth/logout", {
+    const response = await apiFetch("/api/auth/logout", {
       method: "POST",
       credentials: "include",
       headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined
@@ -2723,7 +3143,7 @@ function App() {
   };
 
   const handleResendVerification = useCallback(async (turnstileToken: string) => {
-    const response = await fetch("/api/auth/resend-verification", {
+    const response = await apiFetch("/api/auth/resend-verification", {
       method: "POST",
       credentials: "include",
       headers: {
@@ -2751,17 +3171,26 @@ function App() {
       openAuth("login");
       return;
     }
-    const response = await fetch(`/api/artworks/${artwork.id}/like`, {
+    const response = await apiFetch(`/api/artworks/${artwork.id}/like`, {
       method: "POST",
       credentials: "include",
       headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined
     });
-    const payload = (await response.json()) as { artwork?: Artwork; message?: string };
-    if (!response.ok || !payload.artwork) {
+    const payload = (await response.json()) as {
+      artwork?: Artwork | null;
+      removed?: boolean;
+      message?: string;
+    };
+    if (!response.ok || (!payload.artwork && !payload.removed)) {
       setAuthNotice(payload.message ?? "Unable to like artwork.");
       return;
     }
-    const likedArtwork = payload.artwork;
+    const likedArtwork =
+      payload.artwork ?? {
+        ...artwork,
+        liked: false,
+        likeCount: Math.max(artwork.likeCount - 1, 0)
+      };
     syncArtwork(likedArtwork);
   };
 
@@ -2774,18 +3203,29 @@ function App() {
     if (visibility) {
       headers["content-type"] = "application/json";
     }
-    const response = await fetch(`/api/artworks/${artwork.id}/bookmark`, {
+    const response = await apiFetch(`/api/artworks/${artwork.id}/bookmark`, {
       method: "POST",
       credentials: "include",
       headers,
       body: visibility ? JSON.stringify({ visibility }) : undefined
     });
-    const payload = (await response.json()) as { artwork?: Artwork; message?: string };
-    if (!response.ok || !payload.artwork) {
+    const payload = (await response.json()) as {
+      artwork?: Artwork | null;
+      removed?: boolean;
+      message?: string;
+    };
+    if (!response.ok || (!payload.artwork && !payload.removed)) {
       setAuthNotice(payload.message ?? "Unable to bookmark artwork.");
       return;
     }
-    syncArtwork(payload.artwork);
+    syncArtwork(
+      payload.artwork ?? {
+        ...artwork,
+        bookmarked: false,
+        bookmarkVisibility: null,
+        bookmarkCount: Math.max(artwork.bookmarkCount - 1, 0)
+      }
+    );
   };
 
   const handleDeleteArtwork = async (artwork: Artwork) => {
@@ -2796,7 +3236,7 @@ function App() {
     if (!window.confirm(`Delete "${artwork.title}"?`)) {
       return;
     }
-    const response = await fetch(`/api/artworks/${artwork.id}`, {
+    const response = await apiFetch(`/api/artworks/${artwork.id}`, {
       method: "DELETE",
       credentials: "include",
       headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined
@@ -2826,7 +3266,7 @@ function App() {
       openAuth("login");
       throw new Error("Sign in to edit artwork.");
     }
-    const response = await fetch(`/api/artworks/${artwork.id}`, {
+    const response = await apiFetch(`/api/artworks/${artwork.id}`, {
       method: "PUT",
       credentials: "include",
       headers: {
@@ -2848,7 +3288,7 @@ function App() {
       openAuth("login");
       throw new Error("Sign in to edit artwork.");
     }
-    const response = await fetch(`/api/artworks/${artwork.id}/images/order`, {
+    const response = await apiFetch(`/api/artworks/${artwork.id}/images/order`, {
       method: "PUT",
       credentials: "include",
       headers: {
@@ -2874,7 +3314,7 @@ function App() {
       openAuth("login");
       throw new Error("Sign in to edit artwork.");
     }
-    const response = await fetch(`/api/artworks/${artwork.id}/images/${imageId}`, {
+    const response = await apiFetch(`/api/artworks/${artwork.id}/images/${imageId}`, {
       method: "DELETE",
       credentials: "include",
       headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined
@@ -2901,7 +3341,7 @@ function App() {
     for (const file of files) {
       formData.append("files", file);
     }
-    const response = await fetch(`/api/artworks/${artwork.id}/images`, {
+    const response = await apiFetch(`/api/artworks/${artwork.id}/images`, {
       method: "POST",
       credentials: "include",
       headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined,
@@ -2933,7 +3373,7 @@ function App() {
     }
     setStorageUnlockSubmitting(true);
     try {
-      const response = await fetch("/api/storage/unlock-slot", {
+      const response = await apiFetch("/api/storage/unlock-slot", {
         method: "POST",
         credentials: "include",
         headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined
@@ -2964,7 +3404,7 @@ function App() {
       openAuth("login");
       throw new Error("Sign in to comment.");
     }
-    const response = await fetch(`/api/artworks/${artwork.id}/comments`, {
+    const response = await apiFetch(`/api/artworks/${artwork.id}/comments`, {
       method: "POST",
       credentials: "include",
       headers: {
@@ -2995,17 +3435,22 @@ function App() {
       openAuth("login");
       return;
     }
-    const response = await fetch(`/api/novels/${novel.id}/like`, {
+    const response = await apiFetch(`/api/novels/${novel.id}/like`, {
       method: "POST",
       credentials: "include",
       headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined
     });
-    const payload = (await response.json()) as NovelMutationResponse | { message?: string };
-    if (!response.ok || !("novel" in payload)) {
+    const payload = (await response.json()) as NovelInteractionResponse | { message?: string };
+    if (!response.ok || !("novelAvailable" in payload)) {
       setAuthNotice(payload.message ?? "Unable to like novel.");
       return;
     }
-    syncNovel(payload.novel);
+    if (payload.novelAvailable) {
+      syncNovel(payload.novel);
+    } else {
+      syncNovel({ ...novel, likeCount: Math.max(novel.likeCount - 1, 0), liked: false });
+      setAuthNotice(payload.message);
+    }
   };
 
   const handleNovelBookmark = async (novel: Novel) => {
@@ -3013,17 +3458,26 @@ function App() {
       openAuth("login");
       return;
     }
-    const response = await fetch(`/api/novels/${novel.id}/bookmark`, {
+    const response = await apiFetch(`/api/novels/${novel.id}/bookmark`, {
       method: "POST",
       credentials: "include",
       headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined
     });
-    const payload = (await response.json()) as NovelMutationResponse | { message?: string };
-    if (!response.ok || !("novel" in payload)) {
+    const payload = (await response.json()) as NovelInteractionResponse | { message?: string };
+    if (!response.ok || !("novelAvailable" in payload)) {
       setAuthNotice(payload.message ?? "Unable to bookmark novel.");
       return;
     }
-    syncNovel(payload.novel);
+    if (payload.novelAvailable) {
+      syncNovel(payload.novel);
+    } else {
+      syncNovel({
+        ...novel,
+        bookmarkCount: Math.max(novel.bookmarkCount - 1, 0),
+        bookmarked: false
+      });
+      setAuthNotice(payload.message);
+    }
   };
 
   const handleUpdateReadingProgress = async (
@@ -3034,7 +3488,7 @@ function App() {
     if (!currentUser) {
       return;
     }
-    const response = await fetch(`/api/novels/${novel.id}/progress`, {
+    const response = await apiFetch(`/api/novels/${novel.id}/progress`, {
       method: "PUT",
       credentials: "include",
       headers: {
@@ -3077,7 +3531,7 @@ function App() {
       openAuth("login");
       throw new Error("Sign in to comment.");
     }
-    const response = await fetch(`/api/novels/${novel.id}/comments`, {
+    const response = await apiFetch(`/api/novels/${novel.id}/comments`, {
       method: "POST",
       credentials: "include",
       headers: {
@@ -3104,7 +3558,7 @@ function App() {
   };
 
   const handleUpdateNovelComment = async (comment: Comment, body: string) => {
-    const response = await fetch(`/api/novel-comments/${comment.id}`, {
+    const response = await apiFetch(`/api/novel-comments/${comment.id}`, {
       method: "PUT",
       credentials: "include",
       headers: {
@@ -3133,7 +3587,7 @@ function App() {
   };
 
   const handleDeleteNovelComment = async (comment: Comment) => {
-    const response = await fetch(`/api/novel-comments/${comment.id}`, {
+    const response = await apiFetch(`/api/novel-comments/${comment.id}`, {
       method: "DELETE",
       credentials: "include",
       headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined
@@ -3161,7 +3615,7 @@ function App() {
   };
 
   const handleUpdateComment = async (comment: Comment, body: string) => {
-    const response = await fetch(`/api/comments/${comment.id}`, {
+    const response = await apiFetch(`/api/comments/${comment.id}`, {
       method: "PUT",
       credentials: "include",
       headers: {
@@ -3190,7 +3644,7 @@ function App() {
   };
 
   const handleDeleteComment = async (comment: Comment) => {
-    const response = await fetch(`/api/comments/${comment.id}`, {
+    const response = await apiFetch(`/api/comments/${comment.id}`, {
       method: "DELETE",
       credentials: "include",
       headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined
@@ -3225,7 +3679,7 @@ function App() {
       openAuth("login");
       throw new Error("Sign in to report artwork.");
     }
-    const response = await fetch(`/api/artworks/${artwork.id}/report`, {
+    const response = await apiFetch(`/api/artworks/${artwork.id}/report`, {
       method: "POST",
       credentials: "include",
       headers: {
@@ -3270,7 +3724,7 @@ function App() {
       openAuth("login");
       throw new Error("Sign in to report comments.");
     }
-    const response = await fetch(`/api/comments/${comment.id}/report`, {
+    const response = await apiFetch(`/api/comments/${comment.id}/report`, {
       method: "POST",
       credentials: "include",
       headers: {
@@ -3309,7 +3763,7 @@ function App() {
     report: ModerationReport,
     status: "resolved" | "dismissed"
   ) => {
-    const response = await fetch(`/api/admin/reports/${report.id}/resolve`, {
+    const response = await apiFetch(`/api/admin/reports/${report.id}/resolve`, {
       method: "POST",
       credentials: "include",
       headers: {
@@ -3352,7 +3806,7 @@ function App() {
     report: ModerationReport,
     action: "hide" | "restore"
   ) => {
-    const response = await fetch(`/api/admin/artworks/${report.targetId}/moderation`, {
+    const response = await apiFetch(`/api/admin/artworks/${report.targetId}/moderation`, {
       method: "POST",
       credentials: "include",
       headers: {
@@ -3391,7 +3845,7 @@ function App() {
     report: ModerationReport,
     action: "hide" | "restore"
   ) => {
-    const response = await fetch(`/api/admin/novels/${report.targetId}/moderation`, {
+    const response = await apiFetch(`/api/admin/novels/${report.targetId}/moderation`, {
       method: "POST",
       credentials: "include",
       headers: {
@@ -3433,7 +3887,7 @@ function App() {
   };
 
   const handleDeleteReportedComment = async (report: ModerationReport) => {
-    const response = await fetch(`/api/comments/${report.targetId}`, {
+    const response = await apiFetch(`/api/comments/${report.targetId}`, {
       method: "DELETE",
       credentials: "include",
       headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined
@@ -3458,7 +3912,7 @@ function App() {
     user: AdminUserSummary,
     suspended: boolean
   ) => {
-    const response = await fetch(`/api/admin/users/${user.id}/suspension`, {
+    const response = await apiFetch(`/api/admin/users/${user.id}/suspension`, {
       method: "POST",
       credentials: "include",
       headers: {
@@ -3508,7 +3962,7 @@ function App() {
   };
 
   const handleUpdateUserRole = async (user: AdminUserSummary, role: UserRole) => {
-    const response = await fetch(`/api/admin/users/${user.id}/role`, {
+    const response = await apiFetch(`/api/admin/users/${user.id}/role`, {
       method: "POST",
       credentials: "include",
       headers: {
@@ -3569,7 +4023,7 @@ function App() {
   };
 
   const handleToggleArtworkReview = async (enabled: boolean) => {
-    const response = await fetch("/api/admin/artwork-review-settings", {
+    const response = await apiFetch("/api/admin/artwork-review-settings", {
       method: "PUT",
       credentials: "include",
       headers: {
@@ -3603,7 +4057,7 @@ function App() {
   };
 
   const handleReviewArtwork = async (artwork: Artwork, action: "approve" | "reject") => {
-    const response = await fetch(`/api/admin/artworks/${artwork.id}/review`, {
+    const response = await apiFetch(`/api/admin/artworks/${artwork.id}/review`, {
       method: "POST",
       credentials: "include",
       headers: {
@@ -3633,7 +4087,7 @@ function App() {
   };
 
   const handleSuspendReportedUser = async (report: ModerationReport) => {
-    const response = await fetch(`/api/admin/users/${report.targetId}/suspension`, {
+    const response = await apiFetch(`/api/admin/users/${report.targetId}/suspension`, {
       method: "POST",
       credentials: "include",
       headers: {
@@ -3693,7 +4147,7 @@ function App() {
     sourceTag: string,
     targetTag: string
   ) => {
-    const response = await fetch(path, {
+    const response = await apiFetch(path, {
       method: "POST",
       credentials: "include",
       headers: {
@@ -3714,7 +4168,7 @@ function App() {
   };
 
   const deleteTagRule = async (path: string) => {
-    const response = await fetch(path, {
+    const response = await apiFetch(path, {
       method: "DELETE",
       credentials: "include",
       headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined
@@ -3762,7 +4216,7 @@ function App() {
       openAuth("login");
       return;
     }
-    const response = await fetch("/api/notifications/read", {
+    const response = await apiFetch("/api/notifications/read", {
       method: "POST",
       credentials: "include",
       headers: {
@@ -3813,7 +4267,7 @@ function App() {
       openAuth("login");
       return null;
     }
-    const response = await fetch(`/api/tags/${encodeURIComponent(tag)}/subscribe`, {
+    const response = await apiFetch(`/api/tags/${encodeURIComponent(tag)}/subscribe`, {
       method: "POST",
       credentials: "include",
       headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined
@@ -3842,7 +4296,7 @@ function App() {
       openAuth("login");
       throw new Error("Sign in to create collections.");
     }
-    const response = await fetch("/api/collections", {
+    const response = await apiFetch("/api/collections", {
       method: "POST",
       credentials: "include",
       headers: {
@@ -3869,7 +4323,7 @@ function App() {
       openAuth("login");
       throw new Error("Sign in to update collections.");
     }
-    const response = await fetch(`/api/collections/${collectionId}`, {
+    const response = await apiFetch(`/api/collections/${collectionId}`, {
       method: "PUT",
       credentials: "include",
       headers: {
@@ -3899,7 +4353,7 @@ function App() {
       openAuth("login");
       throw new Error("Sign in to delete collections.");
     }
-    const response = await fetch(`/api/collections/${collectionId}`, {
+    const response = await apiFetch(`/api/collections/${collectionId}`, {
       method: "DELETE",
       credentials: "include",
       headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined
@@ -3930,7 +4384,7 @@ function App() {
       openAuth("login");
       throw new Error("Sign in to update collections.");
     }
-    const response = await fetch(`/api/collections/${collection.id}/items`, {
+    const response = await apiFetch(`/api/collections/${collection.id}/items`, {
       method: "POST",
       credentials: "include",
       headers: {
@@ -3952,7 +4406,9 @@ function App() {
           }
         : { collections: [payload.collection] }
     );
-    syncArtwork(payload.artwork);
+    if (payload.artwork) {
+      syncArtwork(payload.artwork);
+    }
     return payload.message;
   };
 
@@ -3961,7 +4417,7 @@ function App() {
       openAuth("login");
       throw new Error("Sign in to create series.");
     }
-    const response = await fetch("/api/series", {
+    const response = await apiFetch("/api/series", {
       method: "POST",
       credentials: "include",
       headers: {
@@ -3985,7 +4441,7 @@ function App() {
       openAuth("login");
       throw new Error("Sign in to update series.");
     }
-    const response = await fetch(`/api/series/${seriesId}`, {
+    const response = await apiFetch(`/api/series/${seriesId}`, {
       method: "PUT",
       credentials: "include",
       headers: {
@@ -4015,7 +4471,7 @@ function App() {
       openAuth("login");
       throw new Error("Sign in to delete series.");
     }
-    const response = await fetch(`/api/series/${seriesId}`, {
+    const response = await apiFetch(`/api/series/${seriesId}`, {
       method: "DELETE",
       credentials: "include",
       headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined
@@ -4041,7 +4497,7 @@ function App() {
       openAuth("login");
       throw new Error("Sign in to update series.");
     }
-    const response = await fetch(`/api/series/${series.id}/items`, {
+    const response = await apiFetch(`/api/series/${series.id}/items`, {
       method: "POST",
       credentials: "include",
       headers: {
@@ -4072,7 +4528,7 @@ function App() {
       openAuth("login");
       throw new Error("Sign in to create reading shelves.");
     }
-    const response = await fetch("/api/reading-lists", {
+    const response = await apiFetch("/api/reading-lists", {
       method: "POST",
       credentials: "include",
       headers: {
@@ -4099,7 +4555,7 @@ function App() {
       openAuth("login");
       throw new Error("Sign in to update reading shelves.");
     }
-    const response = await fetch(`/api/reading-lists/${readingListId}`, {
+    const response = await apiFetch(`/api/reading-lists/${readingListId}`, {
       method: "PUT",
       credentials: "include",
       headers: {
@@ -4129,7 +4585,7 @@ function App() {
       openAuth("login");
       throw new Error("Sign in to delete reading shelves.");
     }
-    const response = await fetch(`/api/reading-lists/${readingListId}`, {
+    const response = await apiFetch(`/api/reading-lists/${readingListId}`, {
       method: "DELETE",
       credentials: "include",
       headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined
@@ -4157,7 +4613,7 @@ function App() {
       openAuth("login");
       throw new Error("Sign in to update reading shelves.");
     }
-    const response = await fetch(`/api/reading-lists/${readingList.id}/novels`, {
+    const response = await apiFetch(`/api/reading-lists/${readingList.id}/novels`, {
       method: "POST",
       credentials: "include",
       headers: {
@@ -4179,7 +4635,9 @@ function App() {
           }
         : { readingLists: [payload.readingList] }
     );
-    syncNovel(payload.novel);
+    if (payload.novelAvailable) {
+      syncNovel(payload.novel);
+    }
     return payload;
   };
 
@@ -4188,7 +4646,7 @@ function App() {
       openAuth("login");
       throw new Error("Sign in to create serials.");
     }
-    const response = await fetch("/api/novel-series", {
+    const response = await apiFetch("/api/novel-series", {
       method: "POST",
       credentials: "include",
       headers: {
@@ -4215,7 +4673,7 @@ function App() {
       openAuth("login");
       throw new Error("Sign in to update serials.");
     }
-    const response = await fetch(`/api/novel-series/${seriesId}`, {
+    const response = await apiFetch(`/api/novel-series/${seriesId}`, {
       method: "PUT",
       credentials: "include",
       headers: {
@@ -4245,7 +4703,7 @@ function App() {
       openAuth("login");
       throw new Error("Sign in to delete serials.");
     }
-    const response = await fetch(`/api/novel-series/${seriesId}`, {
+    const response = await apiFetch(`/api/novel-series/${seriesId}`, {
       method: "DELETE",
       credentials: "include",
       headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined
@@ -4273,7 +4731,7 @@ function App() {
       openAuth("login");
       throw new Error("Sign in to update serials.");
     }
-    const response = await fetch(`/api/novel-series/${series.id}/novels`, {
+    const response = await apiFetch(`/api/novel-series/${series.id}/novels`, {
       method: "POST",
       credentials: "include",
       headers: {
@@ -4304,10 +4762,11 @@ function App() {
       return;
     }
     setGalleryLoadingMore(true);
+    setGalleryLoadMoreError("");
     const params = new URLSearchParams(galleryParams);
     params.set("cursor", gallery.nextCursor);
     try {
-      const response = await fetch(`/api/gallery?${params.toString()}`, { credentials: "include" });
+      const response = await apiFetch(`/api/gallery?${params.toString()}`, { credentials: "include" });
       const payload = await readJsonResponse<GalleryResponse | { message?: string }>(
         response,
         "Gallery page could not be loaded."
@@ -4319,14 +4778,24 @@ function App() {
       }
       setGallery((current) =>
         current
-          ? {
-              ...payload,
-              artworks: [...current.artworks, ...payload.artworks]
-            }
+          ? "metadataIncluded" in payload && payload.metadataIncluded === false
+            ? {
+                ...current,
+                artworks: [...current.artworks, ...payload.artworks],
+                nextCursor: payload.nextCursor
+              }
+            : {
+                ...payload,
+                artworks: [...current.artworks, ...payload.artworks]
+              }
           : payload
       );
+      setGalleryLoadMoreError("");
     } catch (error) {
       console.error("Unable to load more artwork", error);
+      setGalleryLoadMoreError(
+        error instanceof Error ? error.message : "More artwork could not be loaded."
+      );
     } finally {
       setGalleryLoadingMore(false);
     }
@@ -4347,39 +4816,25 @@ function App() {
       files.forEach((file) => formData.append("files", file));
     }
     try {
-      const payload = await new Promise<UploadResponse | { message: string }>((resolve, reject) => {
-        const request = new XMLHttpRequest();
-        request.open("POST", "/api/upload");
-        request.withCredentials = true;
-        if (csrfToken) {
-          request.setRequestHeader(csrfHeaderName, csrfToken);
-        }
-        request.upload.onprogress = (progressEvent) => {
-          if (!progressEvent.lengthComputable) {
-            return;
+      const payload = await apiUploadRequest<UploadResponse | { message?: string }>(
+        "/api/upload",
+        formData,
+        {
+          onProgress: ({ percent }) => {
+            if (percent !== null) {
+              setUploadProgress(Math.min(99, percent));
+            }
           }
-          setUploadProgress(Math.min(99, Math.round((progressEvent.loaded / progressEvent.total) * 100)));
-        };
-        request.onload = () => {
-          let parsed: UploadResponse | { message: string };
-          try {
-            parsed = JSON.parse(request.responseText || "{}") as UploadResponse | { message: string };
-          } catch {
-            parsed = { message: "Upload failed." };
-          }
-          if (request.status < 200 || request.status >= 300) {
-            resolve("message" in parsed ? parsed : { message: "Upload failed." });
-            return;
-          }
-          resolve(parsed);
-        };
-        request.onerror = () => reject(new Error("Upload failed."));
-        request.onabort = () => reject(new Error("Upload cancelled."));
-        request.send(formData);
-      });
+        },
+        "Upload failed."
+      );
 
-      if (!("artwork" in payload)) {
-        setUploadMessage(payload.message);
+      if (!payload || typeof payload !== "object" || !("artwork" in payload)) {
+        setUploadMessage(
+          payload && typeof payload === "object" && "message" in payload
+            ? payload.message ?? "Upload failed."
+            : "Upload failed."
+        );
         return false;
       }
 
@@ -4420,7 +4875,7 @@ function App() {
     setNovelFormSubmitting(true);
     try {
       const editing = novelFormMode === "edit" && novelFormNovel;
-      const response = await fetch(editing ? `/api/novels/${novelFormNovel.id}` : "/api/novels", {
+      const response = await apiFetch(editing ? `/api/novels/${novelFormNovel.id}` : "/api/novels", {
         method: editing ? "PUT" : "POST",
         credentials: "include",
         headers: {
@@ -4470,7 +4925,7 @@ function App() {
       formData.append("visibility", input.visibility);
       formData.append("coverColor", input.coverColor);
       formData.append("turnstileToken", turnstileToken);
-      const response = await fetch("/api/novels/import", {
+      const response = await apiFetch("/api/novels/import", {
         method: "POST",
         credentials: "include",
         headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined,
@@ -4510,7 +4965,7 @@ function App() {
       openAuth("login");
       throw new Error("Sign in to report novels.");
     }
-    const response = await fetch(`/api/novels/${novel.id}/report`, {
+    const response = await apiFetch(`/api/novels/${novel.id}/report`, {
       method: "POST",
       credentials: "include",
       headers: {
@@ -4553,7 +5008,7 @@ function App() {
     if (!window.confirm(`Delete "${novel.title}"?`)) {
       return;
     }
-    const response = await fetch(`/api/novels/${novel.id}`, {
+    const response = await apiFetch(`/api/novels/${novel.id}`, {
       method: "DELETE",
       credentials: "include",
       headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined
@@ -4595,7 +5050,9 @@ function App() {
       ? searchSuggestions
       : null;
   const artworkSearchSuggestions =
-    searchSuggestionQueryActive && searchSuggestions && !isNovelSearchSuggestions(searchSuggestions)
+    searchSuggestionQueryActive &&
+    searchSuggestions &&
+    !isNovelSearchSuggestions(searchSuggestions)
       ? searchSuggestions
       : null;
   const activeSuggestionTags = searchSuggestionQueryActive ? searchSuggestions?.tags ?? [] : [];
@@ -4610,6 +5067,39 @@ function App() {
     activeSuggestionArtworks.length +
     activeSuggestionNovels.length;
   const hasSearchSuggestions = searchSuggestionTotal > 0;
+
+  useEffect(() => {
+    setActiveSearchSuggestionIndex((current) =>
+      current >= 0 && current < searchSuggestionTotal ? current : -1
+    );
+  }, [activeSearchQuery, searchSuggestionTotal]);
+
+  const setActiveSearchOption = (index: number) => {
+    if (searchSuggestionTotal === 0) {
+      return;
+    }
+    const nextIndex = (index + searchSuggestionTotal) % searchSuggestionTotal;
+    setActiveSearchSuggestionIndex(nextIndex);
+    window.requestAnimationFrame(() => {
+      searchSuggestionsRef.current
+        ?.querySelector<HTMLElement>(`#global-search-option-${nextIndex}`)
+        ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    });
+  };
+
+  const activateSearchOption = () => {
+    if (activeSearchSuggestionIndex < 0) {
+      return false;
+    }
+    const option = searchSuggestionsRef.current?.querySelector(
+      `#global-search-option-${activeSearchSuggestionIndex}`
+    );
+    if (!(option instanceof HTMLButtonElement)) {
+      return false;
+    }
+    option.click();
+    return true;
+  };
 
   return (
     <main className="pixiv-shell">
@@ -4638,9 +5128,12 @@ function App() {
               <div className="brand-mark" aria-hidden="true">
                 N
               </div>
-              <div className="brand-wordmark" aria-label="NEHub">
-                <strong>NEHub</strong>
-                <span>{isNovelSection ? "reading diary" : "art diary"}</span>
+              <div className="brand-wordmark">
+                <strong aria-label="NEHub">
+                  <span className="brand-ne" aria-hidden="true">NE</span>
+                  <span className="brand-hub" aria-hidden="true">Hub</span>
+                </strong>
+                <span className="brand-tagline">{isNovelSection ? "reading diary" : "art diary"}</span>
               </div>
             </a>
             <nav className="main-nav" aria-label="Content types">
@@ -4670,14 +5163,33 @@ function App() {
             </nav>
           </div>
 
-          <div className={classNames("searchbox", searchSuggestionsOpen && "is-open")}>
+          <div
+            className={classNames("searchbox", searchSuggestionsOpen && "is-open")}
+            onBlur={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                setSearchSuggestionsOpen(false);
+                setActiveSearchSuggestionIndex(-1);
+              }
+            }}
+          >
             <Search size={18} />
             <input
               value={activeSearchQuery}
-              onBlur={() => {
-                window.setTimeout(() => setSearchSuggestionsOpen(false), 120);
-              }}
+              aria-label={isNovelSection ? "Search novels" : "Search illustrations"}
+              role="combobox"
+              aria-autocomplete="list"
+              aria-controls="global-search-suggestions"
+              aria-expanded={
+                searchSuggestionsOpen && activeSearchQuery.trim().length >= 2
+              }
+              aria-activedescendant={
+                searchSuggestionsOpen && activeSearchSuggestionIndex >= 0
+                  ? `global-search-option-${activeSearchSuggestionIndex}`
+                  : undefined
+              }
               onChange={(event) => {
+                setSearchSuggestionsError("");
+                setActiveSearchSuggestionIndex(-1);
                 if (isNovelSection) {
                   setNovelQuery(event.target.value);
                   setSearchSuggestionsOpen(true);
@@ -4689,14 +5201,53 @@ function App() {
               onFocus={() => setSearchSuggestionsOpen(true)}
               onKeyDown={(event) => {
                 if (event.key === "Escape") {
+                  event.preventDefault();
                   setSearchSuggestionsOpen(false);
+                  setActiveSearchSuggestionIndex(-1);
+                  return;
+                }
+                if (event.key === "ArrowDown") {
+                  event.preventDefault();
+                  setSearchSuggestionsOpen(true);
+                  setActiveSearchOption(activeSearchSuggestionIndex + 1);
+                  return;
+                }
+                if (event.key === "ArrowUp") {
+                  event.preventDefault();
+                  setSearchSuggestionsOpen(true);
+                  setActiveSearchOption(
+                    activeSearchSuggestionIndex < 0
+                      ? searchSuggestionTotal - 1
+                      : activeSearchSuggestionIndex - 1
+                  );
+                  return;
+                }
+                if (searchSuggestionsOpen && event.key === "Home") {
+                  event.preventDefault();
+                  setActiveSearchOption(0);
+                  return;
+                }
+                if (searchSuggestionsOpen && event.key === "End") {
+                  event.preventDefault();
+                  setActiveSearchOption(searchSuggestionTotal - 1);
+                  return;
+                }
+                if (event.key === "Enter" && activateSearchOption()) {
+                  event.preventDefault();
                 }
               }}
               placeholder={isNovelSection ? "Search works, authors, tags" : "Search works, creators, tags"}
               type="search"
             />
             {searchSuggestionsOpen && activeSearchQuery.trim().length >= 2 ? (
-              <div className="search-suggestions" role="listbox" aria-label="Search suggestions">
+              <div
+                ref={searchSuggestionsRef}
+                id="global-search-suggestions"
+                className="search-suggestions"
+                role={hasSearchSuggestions ? "listbox" : "status"}
+                aria-label="Search suggestions"
+                aria-live="polite"
+              >
                 <div className="search-suggestions-header">
                   <span>
                     <Sparkles size={16} />
@@ -4705,20 +5256,40 @@ function App() {
                   <strong>
                     {searchSuggestionsLoading
                       ? "Scanning"
-                      : hasSearchSuggestions
-                        ? `${formatCount(searchSuggestionTotal)} matches`
-                        : "No matches"}
+                      : searchSuggestionsError
+                        ? "Unavailable"
+                        : hasSearchSuggestions
+                          ? `${formatCount(searchSuggestionTotal)} matches`
+                          : "No matches"}
                   </strong>
                   <small>{activeSearchQuery.trim()}</small>
                 </div>
                 {searchSuggestionsLoading ? <p className="muted">Finding matches.</p> : null}
+                {!searchSuggestionsLoading && searchSuggestionsError ? (
+                  <div className="search-suggestions-error" role="alert">
+                    <span>{searchSuggestionsError}</span>
+                    <button
+                      className="text-button"
+                      type="button"
+                      onClick={() => setContentAccessRevision((revision) => revision + 1)}
+                    >
+                      Try again
+                    </button>
+                  </div>
+                ) : null}
                 {activeSuggestionTags.length ? (
-                  <section>
-                    <span className="search-suggestion-heading">Tags</span>
-                    {activeSuggestionTags.map((tag) => (
+                  <section role="group" aria-labelledby="global-search-tags-label">
+                    <span className="search-suggestion-heading" id="global-search-tags-label">
+                      Tags
+                    </span>
+                    {activeSuggestionTags.map((tag, index) => (
                       <button
                         type="button"
                         key={tag.name}
+                        id={`global-search-option-${index}`}
+                        role="option"
+                        aria-selected={activeSearchSuggestionIndex === index}
+                        onMouseEnter={() => setActiveSearchSuggestionIndex(index)}
                         onMouseDown={(event) => event.preventDefault()}
                         onClick={() => openSuggestedTag(tag.name)}
                       >
@@ -4732,81 +5303,117 @@ function App() {
                   </section>
                 ) : null}
                 {activeSuggestionCreators.length ? (
-                  <section>
-                    <span className="search-suggestion-heading">
+                  <section role="group" aria-labelledby="global-search-creators-label">
+                    <span className="search-suggestion-heading" id="global-search-creators-label">
                       {isNovelSection ? "Authors" : "Creators"}
                     </span>
-                    {activeSuggestionCreators.map((creator) => (
-                      <button
-                        type="button"
-                        key={creator.id}
-                        onMouseDown={(event) => event.preventDefault()}
-                        onClick={() => openSuggestedCreator(creator.handle)}
-                      >
-                        {creator.avatarUrl ? (
-                          <span className="search-suggestion-avatar">
-                            <img src={creator.avatarUrl} alt="" />
+                    {activeSuggestionCreators.map((creator, index) => {
+                      const optionIndex = activeSuggestionTags.length + index;
+                      return (
+                        <button
+                          type="button"
+                          key={creator.id}
+                          id={`global-search-option-${optionIndex}`}
+                          role="option"
+                          aria-selected={activeSearchSuggestionIndex === optionIndex}
+                          onMouseEnter={() => setActiveSearchSuggestionIndex(optionIndex)}
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() => openSuggestedCreator(creator.handle)}
+                        >
+                          {creator.avatarUrl ? (
+                            <span className="search-suggestion-avatar">
+                              <img src={creator.avatarUrl} alt="" />
+                            </span>
+                          ) : (
+                            <DefaultAvatar
+                              className="search-suggestion-avatar"
+                              name={creator.displayName}
+                            />
+                          )}
+                          <span>
+                            <strong>{creator.displayName}</strong>
+                            <small>@{creator.handle}</small>
                           </span>
-                        ) : (
-                          <DefaultAvatar className="search-suggestion-avatar" name={creator.displayName} />
-                        )}
-                        <span>
-                          <strong>{creator.displayName}</strong>
-                          <small>@{creator.handle}</small>
-                        </span>
-                      </button>
-                    ))}
+                        </button>
+                      );
+                    })}
                   </section>
                 ) : null}
                 {activeSuggestionArtworks.length ? (
-                  <section>
-                    <span className="search-suggestion-heading">Works</span>
-                    {activeSuggestionArtworks.map((artwork) => (
-                      <button
-                        type="button"
-                        key={artwork.id}
-                        onMouseDown={(event) => event.preventDefault()}
-                        onClick={() => openSuggestedArtwork(artwork)}
-                      >
-                        <img
-                          className="search-suggestion-thumb"
-                          src={artwork.thumbnailUrl}
-                          alt=""
-                        />
-                        <span>
-                          <strong>{artwork.title}</strong>
-                          <small>by {artwork.creator.displayName}</small>
-                        </span>
-                      </button>
-                    ))}
+                  <section role="group" aria-labelledby="global-search-artworks-label">
+                    <span className="search-suggestion-heading" id="global-search-artworks-label">
+                      Works
+                    </span>
+                    {activeSuggestionArtworks.map((artwork, index) => {
+                      const optionIndex =
+                        activeSuggestionTags.length + activeSuggestionCreators.length + index;
+                      return (
+                        <button
+                          type="button"
+                          key={artwork.id}
+                          id={`global-search-option-${optionIndex}`}
+                          role="option"
+                          aria-selected={activeSearchSuggestionIndex === optionIndex}
+                          onMouseEnter={() => setActiveSearchSuggestionIndex(optionIndex)}
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() => openSuggestedArtwork(artwork)}
+                        >
+                          <ArtworkMedia
+                            className="search-suggestion-thumb"
+                            src={artwork.thumbnailUrl}
+                            alt=""
+                          />
+                          <span>
+                            <strong>{artwork.title}</strong>
+                            <small>by {artwork.creator.displayName}</small>
+                          </span>
+                        </button>
+                      );
+                    })}
                   </section>
                 ) : null}
                 {activeSuggestionNovels.length ? (
-                  <section>
-                    <span className="search-suggestion-heading">Novels</span>
-                    {activeSuggestionNovels.map((novel) => (
-                      <button
-                        type="button"
-                        key={novel.id}
-                        onMouseDown={(event) => event.preventDefault()}
-                        onClick={() => openSuggestedNovel(novel)}
-                      >
-                        <span
-                          className="search-suggestion-novel-cover"
-                          style={{ "--novel-cover": novel.coverColor } as CSSProperties}
+                  <section role="group" aria-labelledby="global-search-novels-label">
+                    <span className="search-suggestion-heading" id="global-search-novels-label">
+                      Novels
+                    </span>
+                    {activeSuggestionNovels.map((novel, index) => {
+                      const optionIndex =
+                        activeSuggestionTags.length +
+                        activeSuggestionCreators.length +
+                        activeSuggestionArtworks.length +
+                        index;
+                      return (
+                        <button
+                          type="button"
+                          key={novel.id}
+                          id={`global-search-option-${optionIndex}`}
+                          role="option"
+                          aria-selected={activeSearchSuggestionIndex === optionIndex}
+                          onMouseEnter={() => setActiveSearchSuggestionIndex(optionIndex)}
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() => openSuggestedNovel(novel)}
                         >
-                          <NotebookText size={17} />
-                        </span>
-                        <span>
-                          <strong>{novel.title}</strong>
-                          <small>by {novel.creator.displayName}</small>
-                        </span>
-                      </button>
-                    ))}
+                          <span
+                            className="search-suggestion-novel-cover"
+                            style={{ "--novel-cover": novel.coverColor } as CSSProperties}
+                          >
+                            <NovelCoverMedia novel={novel} fallback={<NotebookText size={17} />} />
+                          </span>
+                          <span>
+                            <strong>{novel.title}</strong>
+                            <small>by {novel.creator.displayName}</small>
+                          </span>
+                        </button>
+                      );
+                    })}
                   </section>
                 ) : null}
-                {!searchSuggestionsLoading && searchSuggestionQueryActive && !hasSearchSuggestions ? (
-                  <p className="muted">No suggestions found.</p>
+                {!searchSuggestionsLoading &&
+                  !searchSuggestionsError &&
+                  searchSuggestionQueryActive &&
+                  !hasSearchSuggestions ? (
+                    <p className="muted">No suggestions found.</p>
                 ) : null}
               </div>
             ) : null}
@@ -4834,16 +5441,14 @@ function App() {
                 />
               ) : null}
             </div>
-            {showHeaderComposeButton ? (
-              <button
-                className="primary-button"
-                type="button"
-                onClick={isNovelSection ? () => openNovelForm() : openUpload}
-              >
-                {isNovelSection ? <NotebookText size={17} /> : <ImageUp size={17} />}
-                {isNovelSection ? "Write" : "Post"}
-              </button>
-            ) : null}
+            <button
+              className="primary-button"
+              type="button"
+              onClick={isNovelSection ? () => openNovelForm() : openUpload}
+            >
+              {isNovelSection ? <NotebookText size={17} /> : <ImageUp size={17} />}
+              {isNovelSection ? "Write" : "Post"}
+            </button>
             <AccountControl
               user={currentUser}
               onLogin={() => openAuth("login")}
@@ -4887,8 +5492,14 @@ function App() {
         </div>
       ) : null}
 
-      <div className={classNames("page-frame", isNovelSection && "is-novel-section")}>
-        <aside className="left-menu" aria-label="Main sections">
+      <div
+        className={classNames(
+          "page-frame",
+          isNovelSection && "is-novel-section",
+          view === "illustrations" && "is-illustration-feed"
+        )}
+      >
+        <aside ref={leftMenuRef} className="left-menu" aria-label="Main sections">
           {isNovelSection ? (
             <>
               <button
@@ -4920,7 +5531,7 @@ function App() {
                 type="button"
                 onClick={() => showNovels("tags")}
               >
-                <Bell size={18} />
+                <Tag size={18} />
                 Tags
               </button>
               <button
@@ -4945,10 +5556,10 @@ function App() {
                 onClick={() => showNovels("collections")}
               >
                 <FolderOpen size={18} />
-                Collections
+                My shelves
               </button>
               <button
-                className={classNames("menu-item", view === "donate" && "is-active")}
+                className={classNames("menu-item", "menu-secondary-item", view === "donate" && "is-active")}
                 type="button"
                 onClick={showDonate}
               >
@@ -4987,7 +5598,7 @@ function App() {
                 type="button"
                 onClick={showTagSubscriptions}
               >
-                <Bell size={18} />
+                <Tag size={18} />
                 Tags
               </button>
               <button
@@ -5015,7 +5626,7 @@ function App() {
                 Collections
               </button>
               <button
-                className={classNames("menu-item", view === "donate" && "is-active")}
+                className={classNames("menu-item", "menu-secondary-item", view === "donate" && "is-active")}
                 type="button"
                 onClick={showDonate}
               >
@@ -5106,7 +5717,7 @@ function App() {
           {isNovelSection ? (
             <>
               <button
-                className={classNames("menu-item", view === "novels" && routeNovelSection === "terms" && "is-active")}
+                className={classNames("menu-item", "menu-secondary-item", view === "novels" && routeNovelSection === "terms" && "is-active")}
                 type="button"
                 onClick={() => showNovels("terms")}
               >
@@ -5114,7 +5725,7 @@ function App() {
                 Terms
               </button>
               <button
-                className={classNames("menu-item", view === "novels" && routeNovelSection === "privacy" && "is-active")}
+                className={classNames("menu-item", "menu-secondary-item", view === "novels" && routeNovelSection === "privacy" && "is-active")}
                 type="button"
                 onClick={() => showNovels("privacy")}
               >
@@ -5125,7 +5736,7 @@ function App() {
           ) : (
             <>
               <button
-                className={classNames("menu-item", view === "terms" && "is-active")}
+                className={classNames("menu-item", "menu-secondary-item", view === "terms" && "is-active")}
                 type="button"
                 onClick={() => showPolicy("terms")}
               >
@@ -5133,7 +5744,7 @@ function App() {
                 Terms
               </button>
               <button
-                className={classNames("menu-item", view === "privacy" && "is-active")}
+                className={classNames("menu-item", "menu-secondary-item", view === "privacy" && "is-active")}
                 type="button"
                 onClick={() => showPolicy("privacy")}
               >
@@ -5144,6 +5755,7 @@ function App() {
           )}
         </aside>
 
+        <Suspense fallback={<RouteLoading />}>
         {view === "dashboard" ? (
           <Dashboard
             context={routeContext}
@@ -5165,8 +5777,8 @@ function App() {
             canAdminister={canAdminister}
             message={dashboardMessage}
             source={gallery?.source ?? "empty"}
-            tagsCount={gallery?.tags.length ?? 0}
-            creatorsCount={gallery?.creators.length ?? 0}
+            tagsCount={gallery?.tags?.length ?? 0}
+            creatorsCount={gallery?.creators?.length ?? 0}
             totalLikes={totalLikes}
             totalViews={totalViews}
             onUpload={routeContext === "novels" ? () => openNovelForm() : openUpload}
@@ -5197,9 +5809,17 @@ function App() {
           ) : routeNovelSection === "privacy" ? (
             <PolicyPage kind="privacy" context="novels" onOpenTerms={() => showNovels("terms")} />
           ) : (
-            <NovelHubPage
+            <LazyNovelHubPage
               section={routeNovelSection}
               data={novelsData}
+              loading={novelsLoading}
+              error={novelsError}
+              filtersActive={Boolean(
+                novelQuery.trim() ||
+                  activeNovelTag ||
+                  novelMatureFilter !== "all" ||
+                  novelSortMode !== "newest"
+              )}
               csrfToken={csrfToken}
               activityData={activityData}
               featuredNovel={featuredNovel}
@@ -5236,16 +5856,20 @@ function App() {
               onOpenProfile={showProfile}
               onPrivacySecurity={showPrivacySecurity}
               onOpenSection={showNovels}
+              onCreateNovel={() => openNovelForm()}
+              onRetry={() => setContentAccessRevision((revision) => revision + 1)}
             />
           )
         ) : view === "novel" ? (
-          <NovelDetailPage
+          <LazyNovelDetailPage
             detail={novelDetail}
             loading={novelLoading}
+            error={novelDetailError}
             currentUser={currentUser}
             siteKey={authConfig?.turnstileSiteKey ?? ""}
             readingLists={readingLists?.readingLists ?? []}
-            onBack={showNovels}
+            onBack={() => showNovels(routeNovelSection)}
+            onRetry={() => setNovelDetailRevision((revision) => revision + 1)}
             onAuthRequired={() => openAuth("login")}
             onLikeNovel={handleNovelLike}
             onBookmarkNovel={handleNovelBookmark}
@@ -5388,7 +6012,7 @@ function App() {
           )
         ) : view === "seriesList" ? (
           routeContext === "novels" ? (
-            <NovelSeriesListPage
+            <LazyNovelSeriesListPage
               seriesList={novelSeriesList?.series ?? []}
               currentUser={currentUser}
               onAuthRequired={() => openAuth("login")}
@@ -5407,7 +6031,7 @@ function App() {
           )
         ) : view === "series" ? (
           routeContext === "novels" ? (
-            <NovelSeriesPage
+            <LazyNovelSeriesPage
               seriesId={routeSeriesId}
               csrfToken={csrfToken}
               currentUser={currentUser}
@@ -5525,27 +6149,54 @@ function App() {
           />
         ) : view === "artwork" ? (
           <section className="content-main artwork-page-empty">
-            <p className="empty-feed">{detailLoading ? "Loading artwork." : "Artwork could not be loaded."}</p>
+            {detailLoading ? (
+              <div className="feed-state is-loading" role="status" aria-live="polite">
+                <span className="feed-state-indicator" aria-hidden="true" />
+                <strong>Loading artwork</strong>
+                <p>Fetching the work and its discussion.</p>
+              </div>
+            ) : (
+              <div className="feed-state is-error" role="alert">
+                <Flag size={20} aria-hidden="true" />
+                <strong>Artwork could not be loaded</strong>
+                <p>{artworkDetailError || "This work may be unavailable or no longer public."}</p>
+                <div className="feed-state-actions">
+                  <button
+                    className="secondary-button"
+                    type="button"
+                    onClick={() => setArtworkDetailRevision((revision) => revision + 1)}
+                  >
+                    Try again
+                  </button>
+                  <button className="text-button" type="button" onClick={() => showIllustrations("latest")}>
+                    Back to illustrations
+                  </button>
+                </div>
+              </div>
+            )}
           </section>
         ) : view === "illustrations" ? (
           <IllustrationsPage
             gallery={gallery}
-            activityData={activityData}
+            loading={galleryLoading}
+            error={galleryError}
+            filtersActive={Boolean(
+              illustrationQuery.trim() ||
+                activeTag ||
+                illustrationMatureFilter !== "all" ||
+                sort !== "latest"
+            )}
             artworks={artworks}
             creators={recommendedIllustrationCreators}
             prominentTags={prominentTags}
             subscribedTagSet={subscribedTagSet}
-            rankingItems={rankingItems}
             rankingPeriod={rankingPeriod}
-            novelRankingItems={novelRankingData?.rankings ?? []}
-            novelRankingPeriod={novelRankingPeriod}
             matureFilter={illustrationMatureFilter}
             sortMode={sort}
             feedTitle={feedTitle}
             feedMeta={feedMeta}
-            totalLikes={totalLikes}
-            totalViews={totalViews}
             galleryLoadingMore={galleryLoadingMore}
+            galleryLoadMoreError={galleryLoadMoreError}
             isBookmarksView={isBookmarksView}
             onAuthRequired={() => openAuth("login")}
             onPrivacySecurity={showPrivacySecurity}
@@ -5565,31 +6216,88 @@ function App() {
               setActiveTag("");
               setIllustrationQuery("");
               setIllustrationMatureFilter("all");
+              showIllustrations("latest");
             }}
             onOpenTag={showTag}
             onToggleTagSubscription={handleToggleTagSubscription}
             onOpenArtwork={openArtwork}
             onOpenArtworkPage={openArtworkPage}
-            onOpenNovel={openNovel}
             onBookmark={handleBookmark}
             onOpenProfile={showProfile}
             onLoadMore={handleLoadMoreGallery}
             onOpenCreatorDiscover={showCreatorDiscover}
             onOpenRankings={showRankings}
-            onNovelRankingPeriodChange={setNovelRankingPeriod}
             onOpenCollectionDiscover={showCollectionDiscover}
             onOpenSubscriptions={showTagSubscriptions}
+            onCreateArtwork={openUpload}
+            onRetry={() => setContentAccessRevision((revision) => revision + 1)}
           />
         ) : null}
+        </Suspense>
       </div>
+
+      <nav className="mobile-dock" aria-label="Primary navigation">
+        <button
+          className={classNames(isIllustrationsSection && "is-active")}
+          type="button"
+          aria-current={isIllustrationsSection ? "page" : undefined}
+          onClick={() => showIllustrations("latest")}
+        >
+          <Images size={20} />
+          <span>Art</span>
+        </button>
+        <button
+          className={classNames(
+            view === "tag" && routeTag.toLowerCase() === "manga" && "is-active"
+          )}
+          type="button"
+          aria-current={
+            view === "tag" && routeTag.toLowerCase() === "manga" ? "page" : undefined
+          }
+          onClick={() => showTag("manga")}
+        >
+          <Grid3X3 size={20} />
+          <span>Manga</span>
+        </button>
+        <button
+          className="mobile-dock-compose"
+          type="button"
+          onClick={isNovelSection ? () => openNovelForm() : openUpload}
+        >
+          {isNovelSection ? <NotebookText size={21} /> : <ImageUp size={21} />}
+          <span>{isNovelSection ? "Write" : "Post"}</span>
+        </button>
+        <button
+          className={classNames(isNovelSection && "is-active")}
+          type="button"
+          aria-current={isNovelSection ? "page" : undefined}
+          onClick={() => showNovels("home")}
+        >
+          <NotebookText size={20} />
+          <span>Novels</span>
+        </button>
+        <button
+          className={classNames(
+            (view === "profile" || view === "profileSettings" || view === "privacySecurity") &&
+              "is-active"
+          )}
+          type="button"
+          onClick={() => (currentUser ? showProfile(currentUser.username) : openAuth("login"))}
+        >
+          {currentUser ? <UserRound size={20} /> : <LogIn size={20} />}
+          <span>{currentUser ? "You" : "Sign in"}</span>
+        </button>
+      </nav>
 
       {selectedArtwork ? (
         <ArtworkDialog
           detail={artworkDetail}
           fallbackArtwork={selectedArtwork}
           loading={detailLoading}
+          error={artworkDetailError}
           presentation="modal"
           onClose={closeArtwork}
+          onRetry={() => setArtworkDetailRevision((revision) => revision + 1)}
           onLike={handleLike}
           onBookmark={handleBookmark}
           onDelete={handleDeleteArtwork}
@@ -5640,25 +6348,29 @@ function App() {
         onSubmit={handleUpload}
       />
 
-      <NovelFormDrawer
-        open={novelFormOpen}
-        mode={novelFormMode}
-        novel={novelFormNovel}
-        message={novelFormMessage}
-        siteKey={authConfig?.turnstileSiteKey ?? ""}
-        matureAccess={novelsData?.matureAccess ?? null}
-        seriesList={novelSeriesList?.series ?? []}
-        submitting={novelFormSubmitting}
-        onClose={() => {
-          if (!novelFormSubmitting) {
-            setNovelFormOpen(false);
-            setNovelFormNovel(null);
-          }
-        }}
-        onOpenPrivacySecurity={showPrivacySecurity}
-        onSubmit={handleSaveNovel}
-        onImport={handleImportNovel}
-      />
+      {novelFormOpen ? (
+        <Suspense fallback={null}>
+          <LazyNovelFormDrawer
+            open
+            mode={novelFormMode}
+            novel={novelFormNovel}
+            message={novelFormMessage}
+            siteKey={authConfig?.turnstileSiteKey ?? ""}
+            matureAccess={novelsData?.matureAccess ?? null}
+            seriesList={novelSeriesList?.series ?? []}
+            submitting={novelFormSubmitting}
+            onClose={() => {
+              if (!novelFormSubmitting) {
+                setNovelFormOpen(false);
+                setNovelFormNovel(null);
+              }
+            }}
+            onOpenPrivacySecurity={showPrivacySecurity}
+            onSubmit={handleSaveNovel}
+            onImport={handleImportNovel}
+          />
+        </Suspense>
+      ) : null}
 
       {authOpen ? (
         <AuthDialog
@@ -5907,7 +6619,7 @@ function EmailConfirmationPage({
     setMessage(kind === "change" ? "Confirming your email change." : "Confirming your account email.");
 
     try {
-      const response = await fetch(endpoint, {
+      const response = await apiFetch(endpoint, {
         method: "POST",
         credentials: "include",
         headers: {
@@ -6093,7 +6805,7 @@ function DiscordVerificationPage({
     setStatus("pending");
     setMessage("Verifying Discord sign-in.");
     try {
-      const response = await fetch("/api/auth/discord/verify", {
+      const response = await apiFetch("/api/auth/discord/verify", {
         method: "POST",
         credentials: "include",
         headers: {
@@ -6208,7 +6920,7 @@ type MatureAccessNoticeProps = {
   onPrivacySecurity: () => void;
 };
 
-function MatureAccessNotice({
+export function MatureAccessNotice({
   matureAccess,
   onLogin,
   onPrivacySecurity
@@ -6241,6 +6953,17 @@ function MatureAccessNotice({
   );
 }
 
+export type TurnstileAction =
+  | AuthMode
+  | "resend"
+  | "upload"
+  | "comment"
+  | "report"
+  | "email-confirm"
+  | "discord-confirm"
+  | "password-reset"
+  | "password-reset-confirm";
+
 type TurnstileWidgetProps = {
   siteKey: string;
   action: TurnstileAction;
@@ -6248,7 +6971,52 @@ type TurnstileWidgetProps = {
   compact?: boolean;
 };
 
-function TurnstileWidget({ siteKey, action, onToken, compact = false }: TurnstileWidgetProps) {
+const turnstileScriptUrl = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+let turnstileScriptPromise: Promise<void> | null = null;
+
+const loadTurnstileScript = () => {
+  if (window.turnstile) {
+    return Promise.resolve();
+  }
+  if (turnstileScriptPromise) {
+    return turnstileScriptPromise;
+  }
+
+  turnstileScriptPromise = new Promise<void>((resolve, reject) => {
+    const existing = document.querySelector<HTMLScriptElement>(
+      `script[src="${turnstileScriptUrl}"]`
+    );
+    const handleLoad = () => {
+      if (window.turnstile) {
+        resolve();
+      } else {
+        reject(new Error("Turnstile did not initialize."));
+      }
+    };
+    const handleError = () => reject(new Error("Turnstile could not be loaded."));
+
+    if (existing) {
+      existing.addEventListener("load", handleLoad, { once: true });
+      existing.addEventListener("error", handleError, { once: true });
+      return;
+    }
+
+    const script = document.createElement("script");
+    script.src = turnstileScriptUrl;
+    script.async = true;
+    script.defer = true;
+    script.addEventListener("load", handleLoad, { once: true });
+    script.addEventListener("error", handleError, { once: true });
+    document.head.appendChild(script);
+  }).catch((error: unknown) => {
+    turnstileScriptPromise = null;
+    throw error;
+  });
+
+  return turnstileScriptPromise;
+};
+
+export function TurnstileWidget({ siteKey, action, onToken, compact = false }: TurnstileWidgetProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const widgetIdRef = useRef<string>("");
 
@@ -6257,7 +7025,7 @@ function TurnstileWidget({ siteKey, action, onToken, compact = false }: Turnstil
 
     const render = () => {
       if (cancelled || widgetIdRef.current || !containerRef.current || !siteKey || !window.turnstile) {
-        return Boolean(widgetIdRef.current);
+        return;
       }
 
       widgetIdRef.current = window.turnstile.render(containerRef.current, {
@@ -6269,24 +7037,17 @@ function TurnstileWidget({ siteKey, action, onToken, compact = false }: Turnstil
         theme: "light",
         size: "normal"
       });
-      return true;
     };
 
-    if (!render()) {
-      const interval = window.setInterval(() => {
-        if (render()) {
-          window.clearInterval(interval);
-        }
-      }, 150);
-
-      return () => {
-        cancelled = true;
-        window.clearInterval(interval);
-        if (widgetIdRef.current && window.turnstile?.remove) {
-          window.turnstile.remove(widgetIdRef.current);
-        }
-        widgetIdRef.current = "";
-      };
+    if (siteKey) {
+      void loadTurnstileScript()
+        .then(render)
+        .catch((error: unknown) => {
+          if (!cancelled) {
+            console.error("Unable to load Turnstile", error);
+            onToken("");
+          }
+        });
     }
 
     return () => {
@@ -6386,7 +7147,7 @@ function AuthDialog({
     const formData = new FormData(form);
     setSubmitting(true);
     try {
-      const response = await fetch("/api/auth/password-reset/request", {
+      const response = await apiFetch("/api/auth/password-reset/request", {
         method: "POST",
         credentials: "include",
         headers: {
@@ -6437,7 +7198,7 @@ function AuthDialog({
 
     setSubmitting(true);
     try {
-      const response = await fetch("/api/auth/password-reset/confirm", {
+      const response = await apiFetch("/api/auth/password-reset/confirm", {
         method: "POST",
         credentials: "include",
         headers: {
@@ -6481,7 +7242,7 @@ function AuthDialog({
     setSubmitting(true);
     setMessage("");
     try {
-      const response = await fetch("/api/auth/mfa/verify", {
+      const response = await apiFetch("/api/auth/mfa/verify", {
         method: "POST",
         credentials: "include",
         headers: {
@@ -6521,7 +7282,7 @@ function AuthDialog({
     setSubmitting(true);
     setMessage("");
     try {
-      const optionsResponse = await fetch("/api/auth/passkey/options", {
+      const optionsResponse = await apiFetch("/api/auth/passkey/options", {
         method: "POST",
         credentials: "include"
       });
@@ -6540,7 +7301,7 @@ function AuthDialog({
       if (!(credential instanceof PublicKeyCredential)) {
         throw new Error("Passkey sign-in was cancelled.");
       }
-      const verifyResponse = await fetch("/api/auth/passkey/verify", {
+      const verifyResponse = await apiFetch("/api/auth/passkey/verify", {
         method: "POST",
         credentials: "include",
         headers: {
@@ -6599,7 +7360,7 @@ function AuthDialog({
 
     setSubmitting(true);
     try {
-      const response = await fetch(isRegister ? "/api/auth/register" : "/api/auth/login", {
+      const response = await apiFetch(isRegister ? "/api/auth/register" : "/api/auth/login", {
         method: "POST",
         credentials: "include",
         headers: {
@@ -7128,7 +7889,7 @@ function NotificationsPage({
   );
 }
 
-type CreatorAnalyticsPageProps = {
+export type CreatorAnalyticsPageProps = {
   context: RouteContext;
   currentUser: AuthUser | null;
   onAuthRequired: () => void;
@@ -7140,7 +7901,7 @@ function CreatorAnalyticsPage({
   ...props
 }: CreatorAnalyticsPageProps) {
   if (context === "novels") {
-    return <NovelAnalyticsPage {...props} />;
+    return <LazyNovelAnalyticsPage {...props} />;
   }
   return <IllustrationAnalyticsPage context={context} {...props} />;
 }
@@ -7164,7 +7925,7 @@ function IllustrationAnalyticsPage({
     let cancelled = false;
     setLoading(true);
     setMessage("");
-    fetch("/api/analytics/creator", { credentials: "include" })
+    apiFetch("/api/analytics/creator", { credentials: "include" })
       .then(async (response) => {
         const payload = await readJsonResponse<CreatorAnalyticsResponse | { message?: string }>(
           response,
@@ -7365,7 +8126,7 @@ function AnalyticsArtworkRow({ item, onOpen }: AnalyticsArtworkRowProps) {
   const artwork = item.artwork;
   return (
     <button className="analytics-artwork-row" type="button" onClick={() => onOpen(artwork)}>
-      <img src={artwork.thumbnailUrl} alt="" loading="lazy" decoding="async" />
+      <ArtworkMedia src={artwork.thumbnailUrl} alt="" />
       <span>
         <strong>{artwork.title}</strong>
         <small>
@@ -7396,7 +8157,7 @@ function NovelAnalyticsPage({
     let cancelled = false;
     setLoading(true);
     setMessage("");
-    fetch("/api/analytics/novels", { credentials: "include" })
+    apiFetch("/api/analytics/novels", { credentials: "include" })
       .then(async (response) => {
         const payload = await readJsonResponse<CreatorNovelAnalyticsResponse | { message?: string }>(
           response,
@@ -7638,7 +8399,7 @@ function AnalyticsNovelRow({ item }: AnalyticsNovelRowProps) {
   return (
     <a className="analytics-artwork-row analytics-novel-row" href={`/novels/${encodeURIComponent(novel.id)}`}>
       <span className="recent-novel-mark" style={{ background: novel.coverColor }}>
-        {novel.title.slice(0, 1).toUpperCase()}
+        <NovelCoverMedia novel={novel} fallback={novel.title.slice(0, 1).toUpperCase()} />
       </span>
       <span>
         <strong>{novel.title}</strong>
@@ -7736,7 +8497,7 @@ function NovelRecommendationRail({
   onOpenProfile
 }: NovelRecommendationRailProps) {
   const topNovelRanking = rankingItems[0] ?? null;
-  const topNovelRankingScore = topNovelRanking?.score || topNovelRanking?.novel.likeCount || 0;
+  const topNovelRankingScore = topNovelRanking?.score ?? 0;
 
   return (
     <aside className={classNames("right-rail novel-right-rail", className)} aria-label="Novel recommendations">
@@ -7744,7 +8505,7 @@ function NovelRecommendationRail({
         <div className="panel-title ranking-title">
           <span>
             <Trophy size={18} />
-            Ranking
+            Novel ranking
           </span>
           <div className="mini-segmented" aria-label="Novel rail ranking period">
             {(["daily", "weekly"] as RankingPeriod[]).map((period) => (
@@ -7752,6 +8513,7 @@ function NovelRecommendationRail({
                 className={classNames(rankingPeriod === period && "is-active")}
                 key={period}
                 type="button"
+                aria-pressed={rankingPeriod === period}
                 onClick={() => onRankingPeriodChange(period)}
               >
                 {period === "daily" ? "Day" : "Week"}
@@ -7764,7 +8526,7 @@ function NovelRecommendationRail({
             <Trophy size={17} />
           </span>
           <span>
-            <small>{rankingPeriod === "weekly" ? "Weekly top read" : "Daily top read"}</small>
+            <small>{rankingPeriod === "weekly" ? "Weekly leader" : "Daily leader"}</small>
             <strong>{topNovelRanking ? topNovelRanking.novel.title : "Awaiting scores"}</strong>
           </span>
           <em>{formatCount(topNovelRankingScore)} pts</em>
@@ -7778,11 +8540,11 @@ function NovelRecommendationRail({
           >
             <span className="rank-number">{index + 1}</span>
             <span className="novel-ranking-row-cover" style={{ "--novel-cover": novel.coverColor } as CSSProperties}>
-              <NotebookText size={15} />
+              <NovelCoverMedia novel={novel} fallback={<NotebookText size={15} />} />
             </span>
             <span>
               <strong>{novel.title}</strong>
-              <small>{formatCount(score || novel.likeCount)} pts · {formatCount(novel.readMinutes)} min</small>
+              <small>{formatCount(score)} pts · {formatCount(novel.readMinutes)} min</small>
             </span>
           </button>
         ))}
@@ -7855,11 +8617,9 @@ function ActivityRow({ item, onOpenArtwork, onOpenNovel, onOpenProfile }: Activi
             onClick={() => onOpenArtwork(item.artwork as Artwork)}
           >
             <span>{item.message}</span>
-            <img
+            <ArtworkMedia
               src={item.artwork.thumbnailUrl}
               alt=""
-              loading="lazy"
-              decoding="async"
             />
           </button>
         ) : item.novel ? (
@@ -7870,7 +8630,10 @@ function ActivityRow({ item, onOpenArtwork, onOpenNovel, onOpenProfile }: Activi
           >
             <span>{item.message}</span>
             <span className="activity-novel-mark" style={{ background: item.novel.coverColor }}>
-              {item.novel.title.slice(0, 1).toUpperCase()}
+              <NovelCoverMedia
+                novel={item.novel}
+                fallback={item.novel.title.slice(0, 1).toUpperCase()}
+              />
             </span>
           </button>
         ) : (
@@ -7894,7 +8657,7 @@ function ActivityRow({ item, onOpenArtwork, onOpenNovel, onOpenProfile }: Activi
   );
 }
 
-type DashboardProps = {
+export type DashboardProps = {
   context: RouteContext;
   artworks: Artwork[];
   health: HealthResponse | null;
@@ -7946,7 +8709,7 @@ type DashboardProps = {
 
 function Dashboard(props: DashboardProps) {
   if (props.context === "novels") {
-    return <NovelDashboard {...props} />;
+    return <LazyNovelDashboard {...props} />;
   }
   return <IllustrationDashboard {...props} />;
 }
@@ -8342,7 +9105,7 @@ function IllustrationDashboard({
           <div className="artwork-review-list">
             {pendingReviewArtworks.map((artwork) => (
               <article className="artwork-review-row" key={artwork.id}>
-                <img src={artwork.thumbnailUrl} alt="" />
+                <ArtworkMedia src={artwork.thumbnailUrl} alt="" />
                 <div>
                   <strong>{artwork.title}</strong>
                   <span>
@@ -8567,11 +9330,9 @@ function IllustrationDashboard({
           </div>
           {recent.slice(0, 6).map((artwork) => (
             <div className="recent-row" key={artwork.id}>
-              <img
+              <ArtworkMedia
                 src={artwork.thumbnailUrl}
                 alt=""
-                loading="lazy"
-                decoding="async"
               />
               <div>
                 <strong>{artwork.title}</strong>
@@ -9139,7 +9900,7 @@ type TagGovernancePanelProps = {
   onDeleteImplication: (implication: TagImplication) => Promise<string>;
 };
 
-function TagGovernancePanel({
+export function TagGovernancePanel({
   data,
   onSaveAlias,
   onDeleteAlias,
@@ -9319,7 +10080,7 @@ function TagGovernancePanel({
   );
 }
 
-type ProfilePageProps = {
+export type ProfilePageProps = {
   context: RouteContext;
   username: string;
   csrfToken: string;
@@ -9392,7 +10153,7 @@ function TagPage({
       };
     }
 
-    fetch(`/api/tags/${encodeURIComponent(normalizedTag)}?${tagParams.toString()}`, {
+    apiFetch(`/api/tags/${encodeURIComponent(normalizedTag)}?${tagParams.toString()}`, {
       credentials: "include"
     })
       .then(async (response) => {
@@ -9437,7 +10198,7 @@ function TagPage({
     try {
       const params = new URLSearchParams(tagParams);
       params.set("cursor", data.nextCursor);
-      const response = await fetch(
+      const response = await apiFetch(
         `/api/tags/${encodeURIComponent(data.tag)}?${params.toString()}`,
         { credentials: "include" }
       );
@@ -9664,9 +10425,9 @@ type CollectionsPageProps = {
   onOpenCollection: (collectionId: string) => void;
 };
 
-type CollectionAccessKind = "artCollections" | "artSeries" | "readingShelves" | "novelSerials";
+export type CollectionAccessKind = "artCollections" | "artSeries" | "readingShelves" | "novelSerials";
 
-function CollectionAccessCard({
+export function CollectionAccessCard({
   kind,
   onAuthRequired
 }: {
@@ -9766,20 +10527,18 @@ function CollectionFolderPreview({ collection }: { collection: UserCollection })
   return (
     <span className="collection-folder-preview" aria-hidden="true">
       {collection.previewArtworks.slice(0, 3).map((artwork) => (
-        <img
+        <ArtworkMedia
           alt=""
           key={artwork.id}
           src={artwork.thumbnailUrl}
           style={{ backgroundColor: artwork.dominantColor }}
-          loading="lazy"
-          decoding="async"
         />
       ))}
     </span>
   );
 }
 
-function ReadingShelfPreview({ readingList }: { readingList: ReadingList }) {
+export function ReadingShelfPreview({ readingList }: { readingList: ReadingList }) {
   if (readingList.novelCount === 0) {
     return (
       <span className="collection-folder-icon novel-shelf-icon">
@@ -9835,7 +10594,7 @@ function CreatorDiscoverPage({
     setLoading(true);
     setMessage("");
 
-    fetch(`/api/creators?${creatorParams.toString()}`, { credentials: "include" })
+    apiFetch(`/api/creators?${creatorParams.toString()}`, { credentials: "include" })
       .then(async (response) => {
         const payload = await readJsonResponse<CreatorDiscoveryResponse | { message?: string }>(
           response,
@@ -9883,7 +10642,7 @@ function CreatorDiscoverPage({
     try {
       const params = new URLSearchParams(creatorParams);
       params.set("cursor", data.nextCursor);
-      const response = await fetch(`/api/creators?${params.toString()}`, {
+      const response = await apiFetch(`/api/creators?${params.toString()}`, {
         credentials: "include"
       });
       const payload = await readJsonResponse<CreatorDiscoveryResponse | { message?: string }>(
@@ -9918,7 +10677,7 @@ function CreatorDiscoverPage({
     setFollowingBusy(username);
     setMessage("");
     try {
-      const response = await fetch(`/api/users/${encodeURIComponent(username)}/follow`, {
+      const response = await apiFetch(`/api/users/${encodeURIComponent(username)}/follow`, {
         method: "POST",
         credentials: "include",
         headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined
@@ -10091,12 +10850,10 @@ function CreatorDiscoverPage({
                       onClick={() => onOpenProfile(creator.handle)}
                       title={artwork.title}
                     >
-                      <img
+                      <ArtworkMedia
                         src={artwork.thumbnailUrl}
                         alt=""
                         style={{ backgroundColor: artwork.dominantColor }}
-                        loading="lazy"
-                        decoding="async"
                       />
                     </button>
                   ))
@@ -10199,7 +10956,7 @@ function RankingsPage({
     setLoading(true);
     setMessage("");
 
-    fetch(`/api/rankings?period=${period}&limit=50`, { credentials: "include" })
+    apiFetch(`/api/rankings?period=${period}&limit=50`, { credentials: "include" })
       .then(async (response) => {
         const payload = await readJsonResponse<RankingResponse | { message?: string }>(
           response,
@@ -10369,7 +11126,7 @@ function CollectionDiscoverPage({
     setLoading(true);
     setMessage("");
 
-    fetch(`/api/collections/discover?${discoveryParams.toString()}`, { credentials: "include" })
+    apiFetch(`/api/collections/discover?${discoveryParams.toString()}`, { credentials: "include" })
       .then(async (response) => {
         const payload = await readJsonResponse<CollectionDiscoveryResponse | { message?: string }>(
           response,
@@ -10417,7 +11174,7 @@ function CollectionDiscoverPage({
     try {
       const params = new URLSearchParams(discoveryParams);
       params.set("cursor", data.nextCursor);
-      const response = await fetch(`/api/collections/discover?${params.toString()}`, {
+      const response = await apiFetch(`/api/collections/discover?${params.toString()}`, {
         credentials: "include"
       });
       const payload = await readJsonResponse<CollectionDiscoveryResponse | { message?: string }>(
@@ -10784,7 +11541,7 @@ function CollectionPage({
       };
     }
 
-    fetch(`/api/collections/${encodeURIComponent(collectionId)}`, { credentials: "include" })
+    apiFetch(`/api/collections/${encodeURIComponent(collectionId)}`, { credentials: "include" })
       .then(async (response) => {
         const payload = await readJsonResponse<CollectionDetailResponse | { message?: string }>(
           response,
@@ -10832,7 +11589,7 @@ function CollectionPage({
     setMessage("");
     try {
       const params = new URLSearchParams({ cursor: detail.nextCursor });
-      const response = await fetch(
+      const response = await apiFetch(
         `/api/collections/${encodeURIComponent(collectionId)}?${params.toString()}`,
         { credentials: "include" }
       );
@@ -11045,12 +11802,10 @@ function CollectionPage({
                         setForm((current) => ({ ...current, coverArtworkId: artwork.id }))
                       }
                     >
-                      <img
+                      <ArtworkMedia
                         src={artwork.thumbnailUrl}
                         alt=""
                         style={{ backgroundColor: artwork.dominantColor }}
-                        loading="lazy"
-                        decoding="async"
                       />
                       <span>{artwork.title}</span>
                     </button>
@@ -11116,13 +11871,11 @@ function SeriesFolderPreview({ series }: { series: ArtworkSeries }) {
   return (
     <span className="collection-folder-preview series-folder-preview" aria-hidden="true">
       {series.previewArtworks.slice(0, 3).map((artwork) => (
-        <img
+        <ArtworkMedia
           alt=""
           key={artwork.id}
           src={artwork.thumbnailUrl}
           style={{ backgroundColor: artwork.dominantColor }}
-          loading="lazy"
-          decoding="async"
         />
       ))}
     </span>
@@ -11327,7 +12080,7 @@ function SeriesPage({
       };
     }
 
-    fetch(`/api/series/${encodeURIComponent(seriesId)}`, { credentials: "include" })
+    apiFetch(`/api/series/${encodeURIComponent(seriesId)}`, { credentials: "include" })
       .then(async (response) => {
         const payload = await readJsonResponse<ArtworkSeriesDetailResponse | { message?: string }>(
           response,
@@ -11375,7 +12128,7 @@ function SeriesPage({
     setMessage("");
     try {
       const params = new URLSearchParams({ cursor: detail.nextCursor });
-      const response = await fetch(
+      const response = await apiFetch(
         `/api/series/${encodeURIComponent(seriesId)}?${params.toString()}`,
         { credentials: "include" }
       );
@@ -11588,12 +12341,10 @@ function SeriesPage({
                         setForm((current) => ({ ...current, coverArtworkId: artwork.id }))
                       }
                     >
-                      <img
+                      <ArtworkMedia
                         src={artwork.thumbnailUrl}
                         alt=""
                         style={{ backgroundColor: artwork.dominantColor }}
-                        loading="lazy"
-                        decoding="async"
                       />
                       <span>{artwork.title}</span>
                     </button>
@@ -11649,14 +12400,14 @@ function SeriesPage({
 }
 
 type ProfileTab = "works" | "public" | "private" | "collections" | "series";
-type NovelProfileTab = "novels" | "public" | "private" | "readingLists" | "series";
+export type NovelProfileTab = "novels" | "public" | "private" | "readingLists" | "series";
 
 function ProfilePage({
   context,
   ...props
 }: ProfilePageProps) {
   if (context === "novels") {
-    return <NovelProfilePage {...props} />;
+    return <LazyNovelProfilePage {...props} />;
   }
   return <IllustrationProfilePage context={context} {...props} />;
 }
@@ -11721,7 +12472,7 @@ function IllustrationProfilePage({
       };
     }
 
-    fetch(`/api/users/${encodeURIComponent(username)}/profile`, { credentials: "include" })
+    apiFetch(`/api/users/${encodeURIComponent(username)}/profile`, { credentials: "include" })
       .then(async (response) => {
         const payload = await readJsonResponse<UserProfileResponse | { message?: string }>(
           response,
@@ -11779,7 +12530,7 @@ function IllustrationProfilePage({
       mode: followListMode,
       limit: "24"
     });
-    fetch(`/api/users/${encodeURIComponent(username)}/follows?${params.toString()}`, {
+    apiFetch(`/api/users/${encodeURIComponent(username)}/follows?${params.toString()}`, {
       credentials: "include"
     })
       .then(async (response) => {
@@ -11937,7 +12688,7 @@ function IllustrationProfilePage({
       limit: "24"
     });
     try {
-      const response = await fetch(
+      const response = await apiFetch(
         `/api/users/${encodeURIComponent(username)}/follows?${params.toString()}`,
         { credentials: "include" }
       );
@@ -11981,7 +12732,7 @@ function IllustrationProfilePage({
     setFollowListBusyUser(creator.handle);
     setFollowListMessage("");
     try {
-      const response = await fetch(`/api/users/${encodeURIComponent(creator.handle)}/follow`, {
+      const response = await apiFetch(`/api/users/${encodeURIComponent(creator.handle)}/follow`, {
         method: "POST",
         credentials: "include",
         headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined
@@ -12069,7 +12820,7 @@ function IllustrationProfilePage({
       cursor: activeNextCursor
     });
     try {
-      const response = await fetch(
+      const response = await apiFetch(
         `/api/users/${encodeURIComponent(username)}/profile?${params.toString()}`,
         { credentials: "include" }
       );
@@ -12135,7 +12886,7 @@ function IllustrationProfilePage({
     setFollowingBusy(true);
     setMessage("");
     try {
-      const response = await fetch(`/api/users/${encodeURIComponent(profile.username)}/follow`, {
+      const response = await apiFetch(`/api/users/${encodeURIComponent(profile.username)}/follow`, {
         method: "POST",
         credentials: "include",
         headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined
@@ -12178,7 +12929,7 @@ function IllustrationProfilePage({
     setBlockingBusy(true);
     setMessage("");
     try {
-      const response = await fetch(`/api/users/${encodeURIComponent(profile.username)}/block`, {
+      const response = await apiFetch(`/api/users/${encodeURIComponent(profile.username)}/block`, {
         method: "POST",
         credentials: "include",
         headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined
@@ -12244,7 +12995,7 @@ function IllustrationProfilePage({
     }
     setReportSubmitting(true);
     try {
-      const response = await fetch(`/api/users/${encodeURIComponent(profile.username)}/report`, {
+      const response = await apiFetch(`/api/users/${encodeURIComponent(profile.username)}/report`, {
         method: "POST",
         credentials: "include",
         headers: {
@@ -12767,7 +13518,7 @@ function NovelProfilePage({
       };
     }
 
-    fetch(`/api/users/${encodeURIComponent(username)}/novel-profile`, { credentials: "include" })
+    apiFetch(`/api/users/${encodeURIComponent(username)}/novel-profile`, { credentials: "include" })
       .then(async (response) => {
         const payload = await readJsonResponse<NovelProfileResponse | { message?: string }>(
           response,
@@ -12821,7 +13572,7 @@ function NovelProfilePage({
     setFollowListMessage("");
     setFollowListData(null);
     const params = new URLSearchParams({ mode: followListMode, limit: "24" });
-    fetch(`/api/users/${encodeURIComponent(username)}/follows?${params.toString()}`, {
+    apiFetch(`/api/users/${encodeURIComponent(username)}/follows?${params.toString()}`, {
       credentials: "include"
     })
       .then(async (response) => {
@@ -12860,6 +13611,7 @@ function NovelProfilePage({
   }, [currentUser?.id, followListMode, username]);
 
   const profile = profileData?.profile;
+  const stats = profileData?.stats;
   const ownProfile = Boolean(profile?.ownProfile);
   const profileVisibilityMeta = profile
     ? profile.profileVisibility === "members"
@@ -12869,18 +13621,18 @@ function NovelProfilePage({
         : { label: "Public", icon: Eye, tone: "public" }
     : null;
   const ProfileVisibilityIcon = profileVisibilityMeta?.icon;
-  const tabs: Array<{ id: NovelProfileTab; label: string; count: number; icon: typeof NotebookText }> = profileData
+  const tabs: Array<{ id: NovelProfileTab; label: string; count: number; icon: typeof NotebookText }> = stats
     ? [
-        { id: "novels", label: "Novels", count: profileData.stats.novels, icon: NotebookText },
-        { id: "public", label: "Public reads", count: profileData.stats.publicBookmarks, icon: Bookmark },
-        { id: "readingLists", label: "Shelves", count: profileData.stats.publicReadingLists, icon: FolderOpen },
-        { id: "series", label: "Serials", count: profileData.stats.publicSeries, icon: ListOrdered },
+        { id: "novels", label: "Novels", count: stats.novels, icon: NotebookText },
+        { id: "public", label: "Public reads", count: stats.publicBookmarks, icon: Bookmark },
+        { id: "readingLists", label: "Shelves", count: stats.publicReadingLists, icon: FolderOpen },
+        { id: "series", label: "Serials", count: stats.publicSeries, icon: ListOrdered },
         ...(ownProfile
           ? [
               {
                 id: "private" as const,
                 label: "Private reads",
-                count: profileData.stats.privateBookmarks,
+                count: stats.privateBookmarks,
                 icon: Lock
               }
             ]
@@ -12950,7 +13702,7 @@ function NovelProfilePage({
       limit: "24"
     });
     try {
-      const response = await fetch(
+      const response = await apiFetch(
         `/api/users/${encodeURIComponent(username)}/follows?${params.toString()}`,
         { credentials: "include" }
       );
@@ -12993,7 +13745,7 @@ function NovelProfilePage({
     setFollowListBusyUser(creator.handle);
     setFollowListMessage("");
     try {
-      const response = await fetch(`/api/users/${encodeURIComponent(creator.handle)}/follow`, {
+      const response = await apiFetch(`/api/users/${encodeURIComponent(creator.handle)}/follow`, {
         method: "POST",
         credentials: "include",
         headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined
@@ -13050,7 +13802,7 @@ function NovelProfilePage({
       cursor: activeNextCursor
     });
     try {
-      const response = await fetch(
+      const response = await apiFetch(
         `/api/users/${encodeURIComponent(username)}/novel-profile?${params.toString()}`,
         { credentials: "include" }
       );
@@ -13067,11 +13819,9 @@ function NovelProfilePage({
         if (!current) {
           return payload;
         }
-        return {
-          ...current,
+        const mergedProfile = {
           profile: payload.profile,
           matureAccess: payload.matureAccess,
-          stats: payload.stats,
           novels: activeSection === "novels" ? [...current.novels, ...payload.novels] : current.novels,
           publicBookmarks:
             activeSection === "publicBookmarks"
@@ -13094,6 +13844,24 @@ function NovelProfilePage({
             [activeSection]: payload.nextCursors[activeSection]
           }
         };
+        if (payload.statsIncluded) {
+          return {
+            ...mergedProfile,
+            statsIncluded: true as const,
+            stats: payload.stats
+          };
+        }
+        if (current.statsIncluded) {
+          return {
+            ...mergedProfile,
+            statsIncluded: true as const,
+            stats: current.stats
+          };
+        }
+        return {
+          ...mergedProfile,
+          statsIncluded: false as const
+        };
       });
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Novel profile page could not be loaded.");
@@ -13113,7 +13881,7 @@ function NovelProfilePage({
     setFollowingBusy(true);
     setMessage("");
     try {
-      const response = await fetch(`/api/users/${encodeURIComponent(profile.username)}/follow`, {
+      const response = await apiFetch(`/api/users/${encodeURIComponent(profile.username)}/follow`, {
         method: "POST",
         credentials: "include",
         headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined
@@ -13156,7 +13924,7 @@ function NovelProfilePage({
     setBlockingBusy(true);
     setMessage("");
     try {
-      const response = await fetch(`/api/users/${encodeURIComponent(profile.username)}/block`, {
+      const response = await apiFetch(`/api/users/${encodeURIComponent(profile.username)}/block`, {
         method: "POST",
         credentials: "include",
         headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined
@@ -13222,7 +13990,7 @@ function NovelProfilePage({
     }
     setReportSubmitting(true);
     try {
-      const response = await fetch(`/api/users/${encodeURIComponent(profile.username)}/report`, {
+      const response = await apiFetch(`/api/users/${encodeURIComponent(profile.username)}/report`, {
         method: "POST",
         credentials: "include",
         headers: {
@@ -13261,7 +14029,7 @@ function NovelProfilePage({
     <section className="content-main profile-page novel-dedicated-page novel-profile-page">
       {loading ? <p className="empty-feed">Loading novel profile.</p> : null}
       {message ? <ProfileFeedbackNotice message={message} /> : null}
-      {profile && profileData ? (
+      {profile && profileData && stats ? (
         <>
           <div className="profile-hero">
             {profile.avatarUrl ? (
@@ -13317,11 +14085,11 @@ function NovelProfilePage({
                   type="button"
                   onClick={() => setFollowListMode((current) => (current === "following" ? null : "following"))}
                 >
-                  {formatCount(profileData.stats.following)} following
+                  {formatCount(stats.following)} following
                 </button>
-                <span>{formatCount(profileData.stats.totalLikes)} likes</span>
-                <span>{formatCount(profileData.stats.totalReads)} reads</span>
-                <span>{formatCount(profileData.stats.totalWords)} words</span>
+                <span>{formatCount(stats.totalLikes)} likes</span>
+                <span>{formatCount(stats.totalReads)} reads</span>
+                <span>{formatCount(stats.totalWords)} words</span>
                 {ownProfile && currentUser ? (
                   <span>{formatCount(currentUser.storage.siteCredits)} credits</span>
                 ) : null}
@@ -13383,27 +14151,27 @@ function NovelProfilePage({
 	            <span>
 	              <NotebookText size={18} />
 	              <small>Novels</small>
-	              <strong>{formatCount(profileData.stats.novels)}</strong>
+	              <strong>{formatCount(stats.novels)}</strong>
 	            </span>
 	            <span>
 	              <Bookmark size={18} />
 	              <small>Saved reads</small>
-	              <strong>{formatCount(profileData.stats.publicBookmarks + profileData.stats.privateBookmarks)}</strong>
+	              <strong>{formatCount(stats.publicBookmarks + stats.privateBookmarks)}</strong>
 	            </span>
 	            <span>
 	              <Heart size={18} />
 	              <small>Likes</small>
-	              <strong>{formatCount(profileData.stats.totalLikes)}</strong>
+	              <strong>{formatCount(stats.totalLikes)}</strong>
 	            </span>
 	            <span>
 	              <Eye size={18} />
 	              <small>Reads</small>
-	              <strong>{formatCount(profileData.stats.totalReads)}</strong>
+	              <strong>{formatCount(stats.totalReads)}</strong>
 	            </span>
 	            <span>
 	              <FileText size={18} />
 	              <small>Words</small>
-	              <strong>{formatCount(profileData.stats.totalWords)}</strong>
+	              <strong>{formatCount(stats.totalWords)}</strong>
 	            </span>
 	          </div>
 
@@ -13688,7 +14456,7 @@ function ProfileSettingsPage({
     let cancelled = false;
     setLoading(true);
     setMessage("");
-    fetch("/api/settings/profile", { credentials: "include" })
+    apiFetch("/api/settings/profile", { credentials: "include" })
       .then(async (response) => {
         const payload = await readJsonResponse<ProfileSettingsResponse | { message?: string }>(
           response,
@@ -13732,7 +14500,7 @@ function ProfileSettingsPage({
     setSaving(true);
     setMessage("");
     try {
-      const response = await fetch("/api/settings/profile", {
+      const response = await apiFetch("/api/settings/profile", {
         method: "PUT",
         credentials: "include",
         headers: {
@@ -13770,7 +14538,7 @@ function ProfileSettingsPage({
     try {
       const body = new FormData();
       body.append("avatar", file);
-      const response = await fetch("/api/settings/profile/avatar", {
+      const response = await apiFetch("/api/settings/profile/avatar", {
         method: "POST",
         credentials: "include",
         headers: {
@@ -14029,7 +14797,7 @@ function PrivacySecurityPage({
     setSessionsLoading(true);
     setSessionMessage("");
     try {
-      const response = await fetch("/api/settings/sessions", { credentials: "include" });
+      const response = await apiFetch("/api/settings/sessions", { credentials: "include" });
       const payload = await readJsonResponse<AuthSessionsResponse | { message?: string }>(
         response,
         "Active sessions could not be loaded."
@@ -14057,7 +14825,7 @@ function PrivacySecurityPage({
     setBlockedUsersLoading(true);
     setBlockedUsersMessage("");
     try {
-      const response = await fetch("/api/settings/blocked-users", { credentials: "include" });
+      const response = await apiFetch("/api/settings/blocked-users", { credentials: "include" });
       const payload = await readJsonResponse<BlockedUsersResponse | { message?: string }>(
         response,
         "Blocked users could not be loaded."
@@ -14092,7 +14860,7 @@ function PrivacySecurityPage({
     setNotificationPreferencesLoading(true);
     setNotificationPreferencesMessage("");
     try {
-      const response = await fetch("/api/settings/notification-preferences", {
+      const response = await apiFetch("/api/settings/notification-preferences", {
         credentials: "include"
       });
       const payload = await readJsonResponse<
@@ -14126,7 +14894,7 @@ function PrivacySecurityPage({
     setSecurityMessage("");
     setDiscordMessage("");
     try {
-      const response = await fetch("/api/settings/security", { credentials: "include" });
+      const response = await apiFetch("/api/settings/security", { credentials: "include" });
       const payload = await readJsonResponse<SecuritySettingsResponse | { message?: string }>(
         response,
         "Account security settings could not be loaded."
@@ -14154,7 +14922,7 @@ function PrivacySecurityPage({
     let cancelled = false;
     setLoading(true);
     setMessage("");
-    fetch("/api/settings/privacy-security", { credentials: "include" })
+    apiFetch("/api/settings/privacy-security", { credentials: "include" })
       .then(async (response) => {
         const payload = await readJsonResponse<
           PrivacySecuritySettingsResponse | { message?: string }
@@ -14233,7 +15001,7 @@ function PrivacySecurityPage({
         mutedTags: parseTagListInput(mutedTagsInput),
         ...overrides
       };
-      const response = await fetch("/api/settings/privacy-security", {
+      const response = await apiFetch("/api/settings/privacy-security", {
         method: "PUT",
         credentials: "include",
         headers: {
@@ -14304,7 +15072,7 @@ function PrivacySecurityPage({
     setNotificationPreferencesSaving(true);
     setNotificationPreferencesMessage("");
     try {
-      const response = await fetch("/api/settings/notification-preferences", {
+      const response = await apiFetch("/api/settings/notification-preferences", {
         method: "PUT",
         credentials: "include",
         headers: {
@@ -14349,7 +15117,7 @@ function PrivacySecurityPage({
     }
     setPasswordSaving(true);
     try {
-      const response = await fetch("/api/settings/password", {
+      const response = await apiFetch("/api/settings/password", {
         method: "PUT",
         credentials: "include",
         headers: {
@@ -14388,7 +15156,7 @@ function PrivacySecurityPage({
     setEmailChangeMessage("");
     setEmailChangeSaving(true);
     try {
-      const response = await fetch("/api/settings/email/request", {
+      const response = await apiFetch("/api/settings/email/request", {
         method: "POST",
         credentials: "include",
         headers: {
@@ -14432,6 +15200,7 @@ function PrivacySecurityPage({
     const url = new URL(window.location.href);
     url.searchParams.delete("securityApprovalToken");
     url.searchParams.delete("securityApprovalAction");
+    url.searchParams.delete("securityApprovalPasskeyId");
     url.searchParams.delete("securityApprovalStatus");
     url.searchParams.delete("securityApprovalMessage");
     return `${url.pathname}${url.search}${url.hash}`;
@@ -14448,7 +15217,7 @@ function PrivacySecurityPage({
     setSecuritySaving(true);
     setTargetMessage("");
     try {
-      const response = await fetch("/api/settings/security/approval", {
+      const response = await apiFetch("/api/settings/security/approval", {
         method: "POST",
         credentials: "include",
         headers: {
@@ -14501,7 +15270,7 @@ function PrivacySecurityPage({
     setSecuritySaving(true);
     setSecurityMessage("");
     try {
-      const response = await fetch("/api/settings/security/totp/confirm", {
+      const response = await apiFetch("/api/settings/security/totp/confirm", {
         method: "POST",
         credentials: "include",
         headers: {
@@ -14561,7 +15330,7 @@ function PrivacySecurityPage({
     setSecuritySaving(true);
     setDiscordMessage("");
     try {
-      const response = await fetch("/api/settings/security/discord/start", {
+      const response = await apiFetch("/api/settings/security/discord/start", {
         method: "POST",
         credentials: "include",
         headers: {
@@ -14591,7 +15360,7 @@ function PrivacySecurityPage({
     setSecuritySaving(true);
     setSecurityMessage("");
     try {
-      const response = await fetch("/api/settings/security/totp/start", {
+      const response = await apiFetch("/api/settings/security/totp/start", {
         method: "POST",
         credentials: "include",
         headers: {
@@ -14625,7 +15394,7 @@ function PrivacySecurityPage({
     setSecuritySaving(true);
     setSecurityMessage("");
     try {
-      const optionsResponse = await fetch("/api/settings/security/passkeys/options", {
+      const optionsResponse = await apiFetch("/api/settings/security/passkeys/options", {
         method: "POST",
         credentials: "include",
         headers: {
@@ -14650,7 +15419,7 @@ function PrivacySecurityPage({
       if (!(credential instanceof PublicKeyCredential)) {
         throw new Error("Passkey setup was cancelled.");
       }
-      const response = await fetch("/api/settings/security/passkeys", {
+      const response = await apiFetch("/api/settings/security/passkeys", {
         method: "POST",
         credentials: "include",
         headers: {
@@ -14679,7 +15448,7 @@ function PrivacySecurityPage({
     setSecuritySaving(true);
     setSecurityMessage("");
     try {
-      const response = await fetch("/api/settings/security/totp", {
+      const response = await apiFetch("/api/settings/security/totp", {
         method: "DELETE",
         credentials: "include",
         headers: {
@@ -14709,7 +15478,7 @@ function PrivacySecurityPage({
     setSecuritySaving(true);
     setSecurityMessage("");
     try {
-      const response = await fetch("/api/settings/security/email", {
+      const response = await apiFetch("/api/settings/security/email", {
         method: "PUT",
         credentials: "include",
         headers: {
@@ -14741,7 +15510,7 @@ function PrivacySecurityPage({
     setSecuritySaving(true);
     setSecurityMessage("");
     try {
-      const response = await fetch(`/api/settings/security/passkeys/${encodeURIComponent(id)}`, {
+      const response = await apiFetch(`/api/settings/security/passkeys/${encodeURIComponent(id)}`, {
         method: "DELETE",
         credentials: "include",
         headers: {
@@ -14795,7 +15564,7 @@ function PrivacySecurityPage({
     setSecurityApprovalCodeSaving(true);
     setSecurityApprovalCodeMessage("");
     try {
-      const response = await fetch("/api/settings/security/approval/code", {
+      const response = await apiFetch("/api/settings/security/approval/code", {
         method: "POST",
         credentials: "include",
         headers: {
@@ -14844,6 +15613,7 @@ function PrivacySecurityPage({
     const url = new URL(window.location.href);
     url.searchParams.delete("securityApprovalToken");
     url.searchParams.delete("securityApprovalAction");
+    url.searchParams.delete("securityApprovalPasskeyId");
     url.searchParams.delete("securityApprovalStatus");
     url.searchParams.delete("securityApprovalMessage");
     window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
@@ -14869,18 +15639,39 @@ function PrivacySecurityPage({
 
     const approvalToken = params.get("securityApprovalToken") ?? "";
     const action = params.get("securityApprovalAction") ?? "";
-    const approvalKey = `${approvalToken}:${action}`;
+    const passkeyId = params.get("securityApprovalPasskeyId") ?? "";
+    const approvalKey = `${approvalToken}:${action}:${passkeyId}`;
     if (!approvalToken || handledSecurityApprovalRef.current === approvalKey) {
       return;
     }
     handledSecurityApprovalRef.current = approvalKey;
     clearSecurityApprovalParams();
+    if (action === "discord_link") {
+      void completeApprovedDiscordLink(approvalToken);
+      return;
+    }
     if (action === "totp_start") {
       void completeApprovedTotpStart(approvalToken);
       return;
     }
+    if (action === "totp_disable") {
+      void completeApprovedTotpDisable(approvalToken);
+      return;
+    }
+    if (action === "email_mfa_enable") {
+      void completeApprovedEmailMfaToggle(true, approvalToken);
+      return;
+    }
+    if (action === "email_mfa_disable") {
+      void completeApprovedEmailMfaToggle(false, approvalToken);
+      return;
+    }
     if (action === "passkey_add") {
       void completeApprovedPasskeyAdd(approvalToken);
+      return;
+    }
+    if (action === "passkey_delete") {
+      void completeApprovedPasskeyDelete(passkeyId, approvalToken);
       return;
     }
     setSecurityMessage("Security approval action is not supported.");
@@ -14894,7 +15685,7 @@ function PrivacySecurityPage({
     setSessionSaving(savingKey);
     setSessionMessage("");
     try {
-      const response = await fetch(
+      const response = await apiFetch(
         sessionId
           ? `/api/settings/sessions/${encodeURIComponent(sessionId)}`
           : "/api/settings/sessions/revoke-others",
@@ -14930,7 +15721,7 @@ function PrivacySecurityPage({
     setUnblockingUser(username);
     setBlockedUsersMessage("");
     try {
-      const response = await fetch(
+      const response = await apiFetch(
         `/api/settings/blocked-users/${encodeURIComponent(username)}`,
         {
           method: "DELETE",
@@ -14964,7 +15755,7 @@ function PrivacySecurityPage({
     setExportingData(true);
     setExportMessage("");
     try {
-      const response = await fetch("/api/settings/export", { credentials: "include" });
+      const response = await apiFetch("/api/settings/export", { credentials: "include" });
       const payload = await readJsonResponse<AccountExportResponse | { message?: string }>(
         response,
         "Account export could not be created."
@@ -15013,7 +15804,7 @@ function PrivacySecurityPage({
     }
     setDeactivatingAccount(true);
     try {
-      const response = await fetch("/api/settings/account/deactivate", {
+      const response = await apiFetch("/api/settings/account/deactivate", {
         method: "POST",
         credentials: "include",
         headers: {
@@ -16237,9 +17028,12 @@ function DonatePage() {
   );
 }
 
-type NovelHubPageProps = {
+export type NovelHubPageProps = {
   section: NovelSection;
   data: NovelListResponse | null;
+  loading: boolean;
+  error: string;
+  filtersActive: boolean;
   csrfToken: string;
   activityData: ActivityResponse | null;
   featuredNovel: Novel | null;
@@ -16271,11 +17065,16 @@ type NovelHubPageProps = {
   onOpenProfile: (username: string) => void;
   onPrivacySecurity: () => void;
   onOpenSection: (section: NovelSection) => void;
+  onCreateNovel: () => void;
+  onRetry: () => void;
 };
 
 function NovelHubPage({
   section,
   data,
+  loading,
+  error,
+  filtersActive,
   csrfToken,
   activityData,
   featuredNovel,
@@ -16306,7 +17105,9 @@ function NovelHubPage({
   onOpenArtwork,
   onOpenProfile,
   onPrivacySecurity,
-  onOpenSection
+  onOpenSection,
+  onCreateNovel,
+  onRetry
 }: NovelHubPageProps) {
   const [creatorSearchInput, setCreatorSearchInput] = useState("");
   const [creatorSearchQuery, setCreatorSearchQuery] = useState("");
@@ -16408,7 +17209,7 @@ function NovelHubPage({
     setFollowingBusy(username);
     setCreatorMessage("");
     try {
-      const response = await fetch(`/api/users/${encodeURIComponent(username)}/follow`, {
+      const response = await apiFetch(`/api/users/${encodeURIComponent(username)}/follow`, {
         method: "POST",
         credentials: "include",
         headers: csrfToken ? { [csrfHeaderName]: csrfToken } : undefined
@@ -16450,7 +17251,7 @@ function NovelHubPage({
     novels: "All works",
     rankings: `${rankingPeriod === "weekly" ? "Weekly" : "Daily"} ranking`,
     bookmarks: "Bookmarks",
-    collections: "Collection discovery",
+    collections: "My shelves",
     terms: "Terms",
     privacy: "Privacy"
   };
@@ -16462,17 +17263,17 @@ function NovelHubPage({
     creators: creatorSearchQuery
       ? `${formatCount(visibleCreatorItems.length)} authors matching "${creatorSearchQuery}".`
       : `${formatCount(visibleCreatorItems.length)} visible authors publishing readable novels.`,
-    tags: `${formatCount(data?.tags.length ?? 0)} followed novel tags.`,
+    tags: `${formatCount(data?.tags.length ?? 0)} popular novel tags.`,
     novels: activeTag
       ? `Every visible work tagged #${activeTag}.`
       : "The complete readable shelf currently loaded from NEHub.",
-    rankings: `${formatCount(rankingItems.length)} ranked novels from recent ${rankingPeriod === "weekly" ? "weekly" : "daily"} likes.`,
+    rankings: `${formatCount(rankingItems.length)} novels ranked by engagement points among works published in the last ${rankingPeriod === "weekly" ? "week" : "day"}.`,
     bookmarks: `${formatCount(bookmarkedNovels.length)} saved novels from your bookmarks.`,
     collections: shelfSearchQuery
-      ? `${formatCount(visibleCollections.length)} public shelves matching "${shelfSearchQuery}".`
+      ? `${formatCount(visibleCollections.length)} shelves matching "${shelfSearchQuery}".`
       : currentUser
-      ? `${formatCount(visibleCollections.length)} public shelves from your library.`
-      : "Sign in to browse and manage reading shelves.",
+      ? `${formatCount(visibleCollections.length)} shelves in your library.`
+      : "Sign in to view and manage your reading shelves.",
     terms: "Read the terms without leaving this section.",
     privacy: "Read the privacy policy without leaving this section."
   };
@@ -16484,6 +17285,10 @@ function NovelHubPage({
         : section === "bookmarks"
           ? bookmarkedNovels
           : novels;
+  const hasNovelCorpus =
+    (data?.totalCount ?? 0) > 0 ||
+    novels.length > 0 ||
+    rankingItems.length > 0;
   const isRankingsSection = section === "rankings";
   const isCreatorSection = section === "creators";
   const isCollectionSection = section === "collections";
@@ -16491,8 +17296,11 @@ function NovelHubPage({
   const isDedicatedNovelSection = isCreatorSection || isRankingsSection || isCollectionSection;
   const showMatureFilter = !isCreatorSection && !isTagSection && !isCollectionSection;
   const showSortControl = section === "home" || section === "novels";
+  const hasNovelRailContent =
+    rankingItems.length > 0 || (activityData?.activities.length ?? 0) > 0;
   const showNovelRightRail =
-    section === "home" || section === "following" || section === "bookmarks" || section === "novels";
+    hasNovelRailContent &&
+    (section === "home" || section === "following" || section === "bookmarks" || section === "novels");
   const showContinueReading =
     (section === "home" || section === "following") && continueReadingItems.length > 0;
   const prominentNovelTags = data?.tags.slice(0, 12) ?? [];
@@ -16514,10 +17322,30 @@ function NovelHubPage({
         : isCollectionSection
           ? "No reading shelves yet"
           : isTagSection
-            ? "No followed novel tags yet"
+            ? "No novel tags yet"
           : isCreatorSection
               ? "No authors yet"
-              : "No novels match this view";
+              : filtersActive
+                ? "No novels match these filters"
+                : section === "following"
+                  ? "No novels from followed authors yet"
+                  : "No novels have been posted yet";
+  const emptyDescription =
+    filtersActive && (section === "home" || section === "novels")
+      ? "Adjust the rating, sort, tag, or search to broaden this shelf."
+      : section === "following"
+        ? "Follow authors to collect their newest work here."
+        : section === "bookmarks"
+          ? "Save a novel while reading and it will stay on this shelf."
+          : section === "rankings"
+            ? "Rankings appear after published novels begin earning engagement."
+            : section === "collections"
+              ? "Build a shelf as you find novels you want to keep together."
+              : section === "creators"
+                ? "Author profiles will appear after the first public novel is published."
+                : section === "tags"
+                  ? "Tags will appear after authors publish their first work."
+                  : "Start the reading diary with the first public work.";
   const headingClassName = classNames(
     "section-heading novel-feed-heading",
     isCreatorSection && "settings-heading creator-discover-heading",
@@ -16557,12 +17385,11 @@ function NovelHubPage({
       : "No tags";
   const visibleRankingCount = rankingItems.length || (isRankingsSection ? sectionNovels.length : 0);
   const topNovelRanking = rankingItems[0] ?? null;
-  const topNovelRankingScore =
-    topNovelRanking?.score || topNovelRanking?.novel.likeCount || sectionNovels[0]?.likeCount || 0;
+  const topNovelRankingScore = topNovelRanking?.score ?? 0;
   const totalNovelRankingScore =
     rankingItems.length > 0
-      ? rankingItems.reduce((total, item) => total + (item.score || item.novel.likeCount), 0)
-      : sectionNovels.reduce((total, novel) => total + novel.likeCount, 0);
+      ? rankingItems.reduce((total, item) => total + item.score, 0)
+      : 0;
   const visibleShelfNovelCount = visibleCollections.reduce(
     (total, collection) => total + collection.novelCount,
     0
@@ -16614,7 +17441,7 @@ function NovelHubPage({
         <div className="discovery-summary-strip novel-summary-strip" aria-label="Novel tag summary">
           <span>
             <Bell size={18} />
-            <small>Followed tags</small>
+            <small>Popular tags</small>
             <strong>{data ? formatCount(novelTags.length) : "..."}</strong>
           </span>
           <span>
@@ -16650,12 +17477,12 @@ function NovelHubPage({
           </span>
           <span>
             <Trophy size={18} />
-            <small>Top score</small>
+            <small>Top points</small>
             <strong>{formatCount(topNovelRankingScore)}</strong>
           </span>
           <span>
-            <Heart size={18} />
-            <small>Recent likes</small>
+            <Trophy size={18} />
+            <small>Total points</small>
             <strong>{formatCount(totalNovelRankingScore)}</strong>
           </span>
           <span>
@@ -16718,267 +17545,279 @@ function NovelHubPage({
 
   return (
     <>
-      <section className={classNames(sectionClassName, showNovelRightRail && "novel-feed-main")}>
-      {!isCreatorSection && !isRankingsSection && !isCollectionSection ? (
-        <MatureAccessNotice matureAccess={data?.matureAccess ?? null} onLogin={onAuthRequired} onPrivacySecurity={onPrivacySecurity} />
-      ) : null}
-      <div className={headingClassName}>
-        <div>
-          {isCreatorSection ? <p className="eyebrow">Authors</p> : null}
-          <h1>{sectionTitleMap[section]}</h1>
-          <p>{sectionDescriptionMap[section]}</p>
-        </div>
-        <div className="feed-controls novel-feed-controls">
-          {showMatureFilter ? (
-            <label className="rating-filter novel-rating-filter">
-              <Shield size={15} />
-              <select
-                value={matureFilter}
-                onChange={(event) => onMatureFilterChange(event.target.value as MatureFilter)}
-              >
-                {matureFilterOptions.map((option) => (
-                  <option key={option.value} value={option.value}>
-                    {option.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-          ) : null}
-          {showSortControl ? (
-            <label className="filter-chip sort-filter novel-sort-filter">
-              <TrendingUp size={15} />
-              <select
-                value={sortMode}
-                onChange={(event) => onSortModeChange(event.target.value as NovelSortMode)}
-                aria-label="Novel feed"
-              >
-                {novelSortOptions.map((option) => (
-                  <option key={option.value} value={option.value}>
-                    {option.label}
-                  </option>
-                ))}
-              </select>
-              <ChevronDown size={15} aria-hidden="true" />
-            </label>
-          ) : null}
-          {showMatureFilter || showSortControl ? (
-            <button className="filter-reset-button" type="button" onClick={onResetFilters}>
-              Reset
-            </button>
-          ) : null}
-          {isRankingsSection ? (
-            <div className="mini-segmented" aria-label="Novel ranking period">
-              {(["daily", "weekly"] as RankingPeriod[]).map((period) => (
-                <button
-                  className={classNames(rankingPeriod === period && "is-active")}
-                  type="button"
-                  key={period}
-                  onClick={() => onRankingPeriodChange(period)}
-                >
-                  <Trophy size={14} />
-                  {period === "daily" ? "Daily" : "Weekly"}
-                </button>
-              ))}
-            </div>
-          ) : null}
-        </div>
-      </div>
-
-      {isTagSection || isRankingsSection ? novelDiscoverySummaryStrip : null}
-
-      {showContinueReading ? (
-        <section className="novel-continue-section" aria-label="Continue reading">
-          <div className="novels-toolbar">
-            <div>
-              <h2>Continue reading</h2>
-              <p>Resume from your latest saved position.</p>
-            </div>
-          </div>
-          <div className="novel-continue-row">
-            {continueReadingItems.slice(0, 4).map((item) => (
-              <button
-                className="novel-progress-card"
-                key={item.novelId}
-                type="button"
-                onClick={() => onOpenNovel(item.novelId)}
-                style={{ "--novel-cover": item.novel.coverColor } as CSSProperties}
-              >
-                <span className="novel-progress-cover" aria-hidden="true">
-                  <NotebookText size={18} />
-                </span>
-                <span className="novel-progress-copy">
-                  <strong>{item.novel.title}</strong>
-                  <small>
-                    {Math.round(item.scrollPercent)}% · {item.novel.readMinutes} min read
-                  </small>
-                  <em>{formatDateTime(item.updatedAt)}</em>
-                </span>
-                <span className="novel-progress-meter" aria-hidden="true">
-                  <span style={{ width: `${Math.max(3, Math.min(100, item.scrollPercent))}%` }} />
-                </span>
-              </button>
-            ))}
-          </div>
-        </section>
-      ) : null}
-
-      {featuredNovel && (section === "home" || section === "novels") ? (
-        <button
-          className="novel-featured-row"
-          type="button"
-          onClick={() => onOpenNovel(featuredNovel.id)}
-          style={{ "--novel-cover": featuredNovel.coverColor } as CSSProperties}
-        >
-          <span className="novel-featured-cover">
-            <NotebookText size={22} />
-          </span>
-          <span>
-            <small>Featured read</small>
-            <strong>{featuredNovel.title}</strong>
-            <em>{featuredNovel.excerpt}</em>
-          </span>
-          <ChevronDown size={16} />
-        </button>
-      ) : null}
-
-      {prominentNovelTags.length && (section === "home" || section === "following" || section === "novels") ? (
-        <div className="tag-row novel-tag-row" aria-label="Popular novel tags">
-          {prominentNovelTags.map((tag) => (
-            <button
-              className={classNames("tag-pill novel-tag-pill", activeTag === tag.name && "is-active")}
-              key={tag.name}
-              type="button"
-              onClick={() => {
-                onTagFilterChange(activeTag === tag.name ? "" : tag.name);
-                onOpenSection("novels");
-              }}
-            >
-              #{tag.name}
-              <span>{tag.count}</span>
-            </button>
-          ))}
-        </div>
-      ) : null}
-
-      {isCreatorSection ? (
-        <>
-          <div className="creator-discovery-toolbar">
-            <form className="collection-discovery-search" onSubmit={handleCreatorSearchSubmit}>
-              <Search size={18} />
-              <input
-                value={creatorSearchInput}
-                onChange={(event) => setCreatorSearchInput(event.target.value)}
-                placeholder="Search authors"
-                type="search"
-              />
-              <button className="secondary-button" type="submit">
-                Search
-              </button>
-            </form>
-            <div className="mini-segmented" aria-label="Author discovery sort">
-              {creatorDiscoverySortOptions.map((option) => {
-                const Icon = option.icon;
-                return (
-                  <button
-                    className={classNames(creatorSort === option.value && "is-active")}
-                    type="button"
-                    key={option.value}
-                    onClick={() => setCreatorSort(option.value)}
-                  >
-                    <Icon size={15} />
-                    {option.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-          {novelDiscoverySummaryStrip}
+      <section
+        className={classNames(sectionClassName, showNovelRightRail && "novel-feed-main")}
+      >
+        {hasNovelCorpus && !isCreatorSection && !isRankingsSection && !isCollectionSection ? (
           <MatureAccessNotice
             matureAccess={data?.matureAccess ?? null}
             onLogin={onAuthRequired}
             onPrivacySecurity={onPrivacySecurity}
           />
-          {creatorMessage ? <p className="empty-feed">{creatorMessage}</p> : null}
-          <div className="creator-discovery-grid novel-creator-grid" aria-live="polite">
-            {visibleCreatorItems.map(({ creator, authorNovels, latestNovelAt }) => {
-              const ownProfile = currentUser?.username.toLowerCase() === creator.handle.toLowerCase();
-              return (
-                <article className="creator-discovery-card novel-creator-card" key={creator.id}>
-                  <button className="creator-discovery-main" type="button" onClick={() => onOpenProfile(creator.handle)}>
-                    {creator.avatarUrl ? (
-                      <img className="creator-discovery-avatar" src={creator.avatarUrl} alt="" />
-                    ) : (
-                      <DefaultAvatar className="creator-discovery-avatar creator-discovery-avatar-fallback" name={creator.displayName} />
-                    )}
-                    <span className="creator-discovery-copy">
-                      <strong>{creator.displayName}</strong>
-                      <small>@{creator.handle}</small>
-                      <span>{creator.bio || "Author publishing novels on NEHub."}</span>
-                    </span>
-                  </button>
-                  <div className="creator-discovery-previews novel-creator-previews">
-                    {authorNovels.slice(0, 4).length > 0 ? (
-                      authorNovels.slice(0, 4).map((novel) => (
-                        <button
-                          className="creator-preview-tile novel-preview-tile"
-                          type="button"
-                          key={novel.id}
-                          onClick={() => onOpenNovel(novel.id)}
-                          title={novel.title}
-                          style={{ "--novel-cover": novel.coverColor } as CSSProperties}
-                        >
-                          <NotebookText size={18} />
-                        </button>
-                      ))
-                    ) : (
-                      <span className="creator-preview-empty">
-                        <NotebookText size={20} />
-                      </span>
-                    )}
-                  </div>
-                  <div className="creator-discovery-meta">
-                    <span>{formatCount(creator.followerCount)} followers</span>
-                    <span>{formatCount(authorNovels.length)} novels</span>
-                    {latestNovelAt ? <span>Active {dateFormat.format(new Date(latestNovelAt))}</span> : null}
-                  </div>
-                  <div className="creator-discovery-actions">
-                    <button
-                      className="secondary-button"
-                      type="button"
-                      onClick={() => onOpenProfile(creator.handle)}
-                    >
-                      <UserRound size={16} />
-                      Profile
-                    </button>
-                    <button
-                      className={classNames("secondary-button", creator.following && "is-active")}
-                      type="button"
-                      onClick={() =>
-                        ownProfile ? onOpenProfile(creator.handle) : void handleCreatorFollow(creator.handle)
-                      }
-                      disabled={followingBusy === creator.handle}
-                    >
-                      <UserPlus size={16} />
-                      {ownProfile
-                        ? "You"
-                        : followingBusy === creator.handle
-                          ? "Saving"
-                          : creator.following
-                            ? "Following"
-                            : "Follow"}
-                    </button>
-                  </div>
-                </article>
-              );
-            })}
+        ) : null}
+        <div className={headingClassName}>
+          <div>
+            {isCreatorSection ? <p className="eyebrow">Authors</p> : null}
+            <h1>{sectionTitleMap[section]}</h1>
+            <p>{sectionDescriptionMap[section]}</p>
           </div>
-        </>
-      ) : isTagSection ? (
-        <div className="tag-row novel-tag-browser" aria-live="polite" aria-label="Novel tags">
-          {(data?.tags ?? []).map((tag) => (
-            <span className="tag-control novel-tag-control" key={tag.name}>
+          <div className="feed-controls novel-feed-controls">
+            {showMatureFilter ? (
+              <label className="rating-filter novel-rating-filter">
+                <Shield size={15} />
+                <select
+                  value={matureFilter}
+                  onChange={(event) => onMatureFilterChange(event.target.value as MatureFilter)}
+                >
+                  {matureFilterOptions.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
+            {showSortControl ? (
+              <label className="filter-chip sort-filter novel-sort-filter">
+                <TrendingUp size={15} />
+                <select
+                  value={sortMode}
+                  onChange={(event) => onSortModeChange(event.target.value as NovelSortMode)}
+                  aria-label="Novel feed"
+                >
+                  {novelSortOptions.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown size={15} aria-hidden="true" />
+              </label>
+            ) : null}
+            {filtersActive ? (
+              <button className="filter-reset-button" type="button" onClick={onResetFilters}>
+                Reset
+              </button>
+            ) : null}
+            {isRankingsSection ? (
+              <div className="mini-segmented" aria-label="Novel ranking period">
+                {(["daily", "weekly"] as RankingPeriod[]).map((period) => (
+                  <button
+                    className={classNames(rankingPeriod === period && "is-active")}
+                    type="button"
+                    key={period}
+                    aria-pressed={rankingPeriod === period}
+                    onClick={() => onRankingPeriodChange(period)}
+                  >
+                    <Trophy size={14} />
+                    {period === "daily" ? "Daily" : "Weekly"}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        </div>
+
+        {(isTagSection || isRankingsSection) && visibleCount > 0 ? novelDiscoverySummaryStrip : null}
+
+        {showContinueReading ? (
+          <section className="novel-continue-section" aria-label="Continue reading">
+            <div className="novels-toolbar">
+              <div>
+                <h2>Continue reading</h2>
+                <p>Resume from your latest saved position.</p>
+              </div>
+            </div>
+            <div className="novel-continue-row">
+              {continueReadingItems.slice(0, 4).map((item) => (
+                <button
+                  className="novel-progress-card"
+                  key={item.novelId}
+                  type="button"
+                  onClick={() => onOpenNovel(item.novelId)}
+                  style={{ "--novel-cover": item.novel.coverColor } as CSSProperties}
+                >
+                  <span className="novel-progress-cover" aria-hidden="true">
+                    <NovelCoverMedia novel={item.novel} fallback={<NotebookText size={18} />} />
+                  </span>
+                  <span className="novel-progress-copy">
+                    <strong>{item.novel.title}</strong>
+                    <small>
+                      {Math.round(item.scrollPercent)}% · {item.novel.readMinutes} min read
+                    </small>
+                    <em>{formatDateTime(item.updatedAt)}</em>
+                  </span>
+                  <span className="novel-progress-meter" aria-hidden="true">
+                    <span style={{ width: `${Math.max(3, Math.min(100, item.scrollPercent))}%` }} />
+                  </span>
+                </button>
+              ))}
+            </div>
+          </section>
+        ) : null}
+
+        {featuredNovel && (section === "home" || section === "novels") ? (
+          <button
+            className="novel-featured-row"
+            type="button"
+            onClick={() => onOpenNovel(featuredNovel.id)}
+            style={{ "--novel-cover": featuredNovel.coverColor } as CSSProperties}
+          >
+            <span className="novel-featured-cover">
+              <NovelCoverMedia novel={featuredNovel} fallback={<NotebookText size={22} />} />
+            </span>
+            <span>
+              <small>Featured read</small>
+              <strong>{featuredNovel.title}</strong>
+              <em>{featuredNovel.excerpt}</em>
+            </span>
+            <ChevronDown size={16} />
+          </button>
+        ) : null}
+
+        {prominentNovelTags.length && (section === "home" || section === "following" || section === "novels") ? (
+          <div className="tag-row novel-tag-row" aria-label="Popular novel tags">
+            {prominentNovelTags.map((tag) => (
               <button
                 className={classNames("tag-pill novel-tag-pill", activeTag === tag.name && "is-active")}
+                key={tag.name}
+                type="button"
+                onClick={() => {
+                  onTagFilterChange(activeTag === tag.name ? "" : tag.name);
+                  onOpenSection("novels");
+                }}
+              >
+                #{tag.name}
+                <span>{tag.count}</span>
+              </button>
+            ))}
+          </div>
+        ) : null}
+
+        {isCreatorSection ? (
+          <>
+            <div className="creator-discovery-toolbar">
+              <form className="collection-discovery-search" onSubmit={handleCreatorSearchSubmit}>
+                <Search size={18} />
+                <input
+                  value={creatorSearchInput}
+                  onChange={(event) => setCreatorSearchInput(event.target.value)}
+                  placeholder="Search authors"
+                  type="search"
+                />
+                <button className="secondary-button" type="submit">
+                  Search
+                </button>
+              </form>
+              <div className="mini-segmented" aria-label="Author discovery sort">
+                {creatorDiscoverySortOptions.map((option) => {
+                  const Icon = option.icon;
+                  return (
+                    <button
+                      className={classNames(creatorSort === option.value && "is-active")}
+                      type="button"
+                      key={option.value}
+                      onClick={() => setCreatorSort(option.value)}
+                    >
+                      <Icon size={15} />
+                      {option.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            {visibleCount > 0 ? novelDiscoverySummaryStrip : null}
+            {hasNovelCorpus ? (
+              <MatureAccessNotice
+                matureAccess={data?.matureAccess ?? null}
+                onLogin={onAuthRequired}
+                onPrivacySecurity={onPrivacySecurity}
+              />
+            ) : null}
+            {creatorMessage ? <p className="empty-feed">{creatorMessage}</p> : null}
+            <div className="creator-discovery-grid novel-creator-grid" aria-live="polite">
+              {visibleCreatorItems.map(({ creator, authorNovels, latestNovelAt }) => {
+                const ownProfile = currentUser?.username.toLowerCase() === creator.handle.toLowerCase();
+                return (
+                  <article className="creator-discovery-card novel-creator-card" key={creator.id}>
+                    <button className="creator-discovery-main" type="button" onClick={() => onOpenProfile(creator.handle)}>
+                      {creator.avatarUrl ? (
+                        <img className="creator-discovery-avatar" src={creator.avatarUrl} alt="" />
+                      ) : (
+                        <DefaultAvatar className="creator-discovery-avatar creator-discovery-avatar-fallback" name={creator.displayName} />
+                      )}
+                      <span className="creator-discovery-copy">
+                        <strong>{creator.displayName}</strong>
+                        <small>@{creator.handle}</small>
+                        <span>{creator.bio || "Author publishing novels on NEHub."}</span>
+                      </span>
+                    </button>
+                    <div className="creator-discovery-previews novel-creator-previews">
+                      {authorNovels.slice(0, 4).length > 0 ? (
+                        authorNovels.slice(0, 4).map((novel) => (
+                          <button
+                            className={classNames(
+                              "creator-preview-tile novel-preview-tile",
+                              novel.coverImageUrl && "has-cover-image"
+                            )}
+                            type="button"
+                            key={novel.id}
+                            onClick={() => onOpenNovel(novel.id)}
+                            title={novel.title}
+                            style={{ "--novel-cover": novel.coverColor } as CSSProperties}
+                          >
+                            <NovelCoverMedia novel={novel} fallback={<NotebookText size={18} />} />
+                          </button>
+                        ))
+                      ) : (
+                        <span className="creator-preview-empty">
+                          <NotebookText size={20} />
+                        </span>
+                      )}
+                    </div>
+                    <div className="creator-discovery-meta">
+                      <span>{formatCount(creator.followerCount)} followers</span>
+                      <span>{formatCount(authorNovels.length)} novels</span>
+                      {latestNovelAt ? <span>Active {dateFormat.format(new Date(latestNovelAt))}</span> : null}
+                    </div>
+                    <div className="creator-discovery-actions">
+                      <button
+                        className="secondary-button"
+                        type="button"
+                        onClick={() => onOpenProfile(creator.handle)}
+                      >
+                        <UserRound size={16} />
+                        Profile
+                      </button>
+                      <button
+                        className={classNames("secondary-button", creator.following && "is-active")}
+                        type="button"
+                        onClick={() =>
+                          ownProfile ? onOpenProfile(creator.handle) : void handleCreatorFollow(creator.handle)
+                        }
+                        disabled={followingBusy === creator.handle}
+                      >
+                        <UserPlus size={16} />
+                        {ownProfile
+                          ? "You"
+                          : followingBusy === creator.handle
+                            ? "Saving"
+                            : creator.following
+                              ? "Following"
+                              : "Follow"}
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </>
+        ) : isTagSection ? (
+          <div className="tag-row novel-tag-browser" aria-live="polite" aria-label="Novel tags">
+            {(data?.tags ?? []).map((tag) => (
+              <button
+                className={classNames("tag-pill novel-tag-pill", activeTag === tag.name && "is-active")}
+                key={tag.name}
                 type="button"
                 onClick={() => {
                   onTagFilterChange(activeTag === tag.name ? "" : tag.name);
@@ -16988,117 +17827,98 @@ function NovelHubPage({
                 #{tag.name}
                 <span>{formatCount(tag.count)}</span>
               </button>
-              <span className="tag-follow-button is-active" aria-label={`Following #${tag.name}`}>
-                <Bell size={13} />
-              </span>
-            </span>
-          ))}
-        </div>
-      ) : isCollectionSection ? (
-        <>
-          <div className="collection-discovery-toolbar">
-            <form className="collection-discovery-search novel-collection-search" onSubmit={handleShelfSearchSubmit}>
-              <Search size={18} />
-              <input
-                value={shelfSearchInput}
-                onChange={(event) => setShelfSearchInput(event.target.value)}
-                placeholder="Search shelves"
-                type="search"
-                disabled={!currentUser}
-              />
-              <button className="secondary-button" type={currentUser ? "submit" : "button"} onClick={currentUser ? undefined : onAuthRequired}>
-                {currentUser ? "Search" : "Sign in"}
-              </button>
-            </form>
-            <div className="mini-segmented" aria-label="Reading shelf view">
-              {collectionDiscoverySortOptions.map((option) => {
-                const Icon = option.icon;
-                return (
-                  <button
-                    className={classNames(shelfSort === option.value && "is-active")}
-                    type="button"
-                    key={option.value}
-                    onClick={() => setShelfSort(option.value)}
-                    disabled={!currentUser}
-                  >
-                    <Icon size={15} />
-                    {option.value === "largest" ? "Largest" : "Updated"}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-          {novelDiscoverySummaryStrip}
-          <MatureAccessNotice
-            matureAccess={data?.matureAccess ?? null}
-            onLogin={onAuthRequired}
-            onPrivacySecurity={onPrivacySecurity}
-          />
-          <div className="collection-folder-grid collection-discovery-grid novel-collection-grid" aria-live="polite">
-            {visibleCollections.map((collection) => (
-              <article className="collection-discovery-item novel-collection-item" key={collection.id}>
-                <button
-                  className="collection-folder-card novel-shelf-card"
-                  type="button"
-                  onClick={() => onOpenCollection(collection.id)}
-                >
-                  <ReadingShelfPreview readingList={collection} />
-                  <span>
-                    <strong>{collection.title}</strong>
-                    <small>
-                      {formatCount(collection.novelCount)} novels · Updated{" "}
-                      {dateFormat.format(new Date(collection.updatedAt))}
-                    </small>
-                  </span>
-                  {collection.visibility === "public" ? <Eye size={16} /> : <Lock size={16} />}
-                </button>
-                <button
-                  className="collection-owner-link"
-                  type="button"
-                  onClick={() => ownerHandle && onOpenProfile(ownerHandle)}
-                  disabled={!ownerHandle}
-                >
-                  <span>{ownerDisplayName.slice(0, 1).toUpperCase()}</span>
-                  <strong>{ownerDisplayName}</strong>
-                  <small>{ownerHandle ? `@${ownerHandle}` : "Private library"}</small>
-                </button>
-              </article>
             ))}
           </div>
-        </>
-      ) : isRankingsSection ? (
-        <>
-          <MatureAccessNotice
-            matureAccess={data?.matureAccess ?? null}
-            onLogin={onAuthRequired}
-            onPrivacySecurity={onPrivacySecurity}
-          />
-          <div className="ranking-grid novel-ranking-grid" aria-live="polite">
-            {rankingItems.map(({ novel, score }, index) => (
-              <article className="ranking-card novel-ranking-card" key={novel.id}>
-                <div className="ranking-card-rank">
-                  <Trophy size={18} />
-                  #{index + 1}
-                  <span>{formatCount(score || novel.likeCount)} reads</span>
-                </div>
-                <NovelCard
-                  novel={novel}
-                  index={index}
-                  rankingPosition={index + 1}
-                  onOpenNovel={onOpenNovel}
-                  onOpenProfile={onOpenProfile}
+        ) : isCollectionSection ? (
+          <>
+            <div className="collection-discovery-toolbar">
+              <form className="collection-discovery-search novel-collection-search" onSubmit={handleShelfSearchSubmit}>
+                <Search size={18} />
+                <input
+                  value={shelfSearchInput}
+                  onChange={(event) => setShelfSearchInput(event.target.value)}
+                  placeholder="Search shelves"
+                  type="search"
+                  disabled={!currentUser}
                 />
-              </article>
-            ))}
-          </div>
-          {rankingItems.length === 0 && sectionNovels.length > 0 ? (
+                <button className="secondary-button" type={currentUser ? "submit" : "button"} onClick={currentUser ? undefined : onAuthRequired}>
+                  {currentUser ? "Search" : "Sign in"}
+                </button>
+              </form>
+              <div className="mini-segmented" aria-label="Reading shelf view">
+                {collectionDiscoverySortOptions.map((option) => {
+                  const Icon = option.icon;
+                  return (
+                    <button
+                      className={classNames(shelfSort === option.value && "is-active")}
+                      type="button"
+                      key={option.value}
+                      onClick={() => setShelfSort(option.value)}
+                      disabled={!currentUser}
+                    >
+                      <Icon size={15} />
+                      {option.value === "largest" ? "Largest" : "Updated"}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            {visibleCount > 0 ? novelDiscoverySummaryStrip : null}
+            {hasNovelCorpus ? (
+              <MatureAccessNotice
+                matureAccess={data?.matureAccess ?? null}
+                onLogin={onAuthRequired}
+                onPrivacySecurity={onPrivacySecurity}
+              />
+            ) : null}
+            <div className="collection-folder-grid collection-discovery-grid novel-collection-grid" aria-live="polite">
+              {visibleCollections.map((collection) => (
+                <article className="collection-discovery-item novel-collection-item" key={collection.id}>
+                  <button
+                    className="collection-folder-card novel-shelf-card"
+                    type="button"
+                    onClick={() => onOpenCollection(collection.id)}
+                  >
+                    <ReadingShelfPreview readingList={collection} />
+                    <span>
+                      <strong>{collection.title}</strong>
+                      <small>
+                        {formatCount(collection.novelCount)} novels · Updated{" "}
+                        {dateFormat.format(new Date(collection.updatedAt))}
+                      </small>
+                    </span>
+                    {collection.visibility === "public" ? <Eye size={16} /> : <Lock size={16} />}
+                  </button>
+                  <button
+                    className="collection-owner-link"
+                    type="button"
+                    onClick={() => ownerHandle && onOpenProfile(ownerHandle)}
+                    disabled={!ownerHandle}
+                  >
+                    <span>{ownerDisplayName.slice(0, 1).toUpperCase()}</span>
+                    <strong>{ownerDisplayName}</strong>
+                    <small>{ownerHandle ? `@${ownerHandle}` : "Private library"}</small>
+                  </button>
+                </article>
+              ))}
+            </div>
+          </>
+        ) : isRankingsSection ? (
+          <>
+            {hasNovelCorpus ? (
+              <MatureAccessNotice
+                matureAccess={data?.matureAccess ?? null}
+                onLogin={onAuthRequired}
+                onPrivacySecurity={onPrivacySecurity}
+              />
+            ) : null}
             <div className="ranking-grid novel-ranking-grid" aria-live="polite">
-              {sectionNovels.map((novel, index) => (
+              {rankingItems.map(({ novel, score }, index) => (
                 <article className="ranking-card novel-ranking-card" key={novel.id}>
                   <div className="ranking-card-rank">
                     <Trophy size={18} />
                     #{index + 1}
-                    <span>{formatCount(novel.likeCount)} likes</span>
+                    <span>{formatCount(score)} points</span>
                   </div>
                   <NovelCard
                     novel={novel}
@@ -17110,26 +17930,79 @@ function NovelHubPage({
                 </article>
               ))}
             </div>
-          ) : null}
-        </>
-      ) : (
-        <div className="novel-grid" aria-live="polite">
-          {sectionNovels.map((novel, index) => (
-            <NovelCard
-              key={novel.id}
-              novel={novel}
-              index={index}
-              onOpenNovel={onOpenNovel}
-              onOpenProfile={onOpenProfile}
-            />
-          ))}
-        </div>
-      )}
+          </>
+        ) : (
+          <div className="novel-grid" aria-live="polite">
+            {sectionNovels.map((novel, index) => (
+              <NovelCard
+                key={novel.id}
+                novel={novel}
+                index={index}
+                onOpenNovel={onOpenNovel}
+                onOpenProfile={onOpenProfile}
+              />
+            ))}
+          </div>
+        )}
 
-      {!data ? <p className="empty-feed">Loading novels.</p> : null}
-      {data && visibleCount === 0 ? (
-        <p className="empty-feed">{emptyTitle}</p>
-      ) : null}
+        {!data && loading ? (
+          <div className="feed-state is-loading" role="status" aria-live="polite">
+            <span className="feed-state-indicator" aria-hidden="true" />
+            <strong>Loading novels</strong>
+            <p>Fetching the latest readable works.</p>
+          </div>
+        ) : null}
+        {!data && !loading && error ? (
+          <div className="feed-state is-error" role="alert">
+            <Flag size={20} aria-hidden="true" />
+            <strong>Novels could not be loaded</strong>
+            <p>{error}</p>
+            <button className="secondary-button" type="button" onClick={onRetry}>
+              Try again
+            </button>
+          </div>
+        ) : null}
+        {data && visibleCount === 0 ? (
+          <div className="feed-state empty-content-state">
+            <NotebookText size={22} aria-hidden="true" />
+            <strong>{emptyTitle}</strong>
+            <p>{emptyDescription}</p>
+            <div className="feed-state-actions">
+              {filtersActive && (section === "home" || section === "novels") ? (
+                <button className="secondary-button" type="button" onClick={onResetFilters}>
+                  Reset filters
+                </button>
+              ) : section === "following" ? (
+                <button
+                  className="secondary-button"
+                  type="button"
+                  onClick={() => onOpenSection("creators")}
+                >
+                  <UserPlus size={16} />
+                  Find authors
+                </button>
+              ) : section === "bookmarks" || section === "rankings" || section === "collections" ? (
+                <button
+                  className="secondary-button"
+                  type="button"
+                  onClick={() => onOpenSection("home")}
+                >
+                  <NotebookText size={16} />
+                  Browse novels
+                </button>
+              ) : (
+                <button
+                  className="secondary-button"
+                  type="button"
+                  onClick={currentUser ? onCreateNovel : onAuthRequired}
+                >
+                  <NotebookText size={16} />
+                  {currentUser ? "Write a novel" : "Sign in to write"}
+                </button>
+              )}
+            </div>
+          </div>
+        ) : null}
       </section>
       {novelRightRail}
     </>
@@ -17163,10 +18036,14 @@ function NovelCard({ novel, index, rankingPosition, onOpenNovel, onOpenProfile }
           onOpenNovel(novel.id);
         }}
       >
-        <span className="novel-spine" aria-hidden="true" />
+        <NovelCoverMedia
+          novel={novel}
+          className="novel-card-cover-image"
+          fallback={<span className="novel-spine" aria-hidden="true" />}
+        />
         <span className="novel-card-content">
           <small>
-            {novel.isDraft ? "Draft" : novelVisibilityLabel(novel.visibility)} · {novel.id}
+            {novel.isDraft ? "Draft" : novelVisibilityLabel(novel.visibility)} · {formatCount(novel.wordCount)} words
           </small>
           <strong>{novel.title}</strong>
           <em>{novel.description || novel.excerpt}</em>
@@ -17184,16 +18061,16 @@ function NovelCard({ novel, index, rankingPosition, onOpenNovel, onOpenProfile }
         <span>{novel.readMinutes} min</span>
       </div>
       <div className="novel-card-meta">
-        <span>
-          <Heart size={14} />
+        <span role="img" aria-label={`${formatCount(novel.likeCount)} likes`}>
+          <Heart size={14} aria-hidden="true" />
           {formatCount(novel.likeCount)}
         </span>
-        <span>
-          <Bookmark size={14} />
+        <span role="img" aria-label={`${formatCount(novel.bookmarkCount)} bookmarks`}>
+          <Bookmark size={14} aria-hidden="true" />
           {formatCount(novel.bookmarkCount)}
         </span>
-        <span>
-          <Eye size={14} />
+        <span role="img" aria-label={`${formatCount(novel.viewCount)} views`}>
+          <Eye size={14} aria-hidden="true" />
           {formatCount(novel.viewCount)}
         </span>
         <span>{dateFormat.format(new Date(novel.createdAt))}</span>
@@ -17202,13 +18079,15 @@ function NovelCard({ novel, index, rankingPosition, onOpenNovel, onOpenProfile }
   );
 }
 
-type NovelDetailPageProps = {
+export type NovelDetailPageProps = {
   detail: NovelResponse | null;
   loading: boolean;
+  error: string;
   currentUser: AuthUser | null;
   siteKey: string;
   readingLists: ReadingList[];
   onBack: () => void;
+  onRetry: () => void;
   onAuthRequired: () => void;
   onLikeNovel: (novel: Novel) => void;
   onBookmarkNovel: (novel: Novel) => void;
@@ -17244,10 +18123,12 @@ type NovelDetailPageProps = {
 function NovelDetailPage({
   detail,
   loading,
+  error,
   currentUser,
   siteKey,
   readingLists,
   onBack,
+  onRetry,
   onAuthRequired,
   onLikeNovel,
   onBookmarkNovel,
@@ -17317,7 +18198,7 @@ function NovelDetailPage({
   const markdownHtml = useMemo(
     () =>
       detail?.novel.contentFormat === "markdown"
-        ? renderNovelMarkdown(detail.novel.body)
+        ? renderLegacyNovelMarkdown(detail.novel.body)
         : "",
     [detail?.novel.body, detail?.novel.contentFormat]
   );
@@ -17325,7 +18206,27 @@ function NovelDetailPage({
   if (!detail) {
     return (
       <section className="content-main novel-detail-page">
-        <p className="empty-feed">{loading ? "Loading work." : "Work could not be loaded."}</p>
+        {loading ? (
+          <div className="feed-state is-loading" role="status" aria-live="polite">
+            <span className="feed-state-indicator" aria-hidden="true" />
+            <strong>Loading novel</strong>
+            <p>Preparing the work and your reading controls.</p>
+          </div>
+        ) : (
+          <div className="feed-state is-error" role="alert">
+            <Flag size={20} aria-hidden="true" />
+            <strong>Novel could not be loaded</strong>
+            <p>{error || "This work may be unavailable or no longer public."}</p>
+            <div className="feed-state-actions">
+              <button className="secondary-button" type="button" onClick={onRetry}>
+                Try again
+              </button>
+              <button className="text-button" type="button" onClick={onBack}>
+                Back to novels
+              </button>
+            </div>
+          </div>
+        )}
       </section>
     );
   }
@@ -17346,6 +18247,36 @@ function NovelDetailPage({
   const readerPositionLabel =
     novel.contentFormat === "markdown" ? "Markdown" : `${safePageIndex + 1} / ${totalPages}`;
   const novelStatusLabel = novel.isDraft ? "Draft" : novel.visibility;
+  const renderNovelTocPanel = (placement: "compact" | "sidebar") =>
+    novel.toc.length > 0 ? (
+      <section
+        className={classNames(
+          "side-panel",
+          "novel-toc-panel",
+          placement === "compact" ? "novel-toc-panel-compact" : "novel-toc-panel-sidebar"
+        )}
+      >
+        <div className="panel-title">
+          <ListOrdered size={18} />
+          Contents
+        </div>
+        <div className="novel-toc">
+          {novel.toc.map((item) => (
+            <button
+              className="novel-toc-item"
+              key={item.id}
+              type="button"
+              style={{ paddingLeft: `${(item.level - 1) * 10 + 12}px` }}
+              onClick={() => {
+                document.getElementById(item.id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+              }}
+            >
+              {item.text}
+            </button>
+          ))}
+        </div>
+      </section>
+    ) : null;
   const saveReadingProgress = (nextPageIndex = safePageIndex) => {
     if (!currentUser) {
       return;
@@ -17562,13 +18493,27 @@ function NovelDetailPage({
   return (
     <article className="content-main novel-detail-page">
       <MatureAccessNotice matureAccess={detail?.matureAccess ?? null} onLogin={onAuthRequired} onPrivacySecurity={onPrivacySecurity} />
-      <header className="novel-detail-hero" style={{ "--novel-cover": novel.coverColor } as CSSProperties}>
+      <header
+        className={classNames("novel-detail-hero", novel.coverImageUrl && "has-cover-image")}
+        style={{ "--novel-cover": novel.coverColor } as CSSProperties}
+      >
         <button className="secondary-button novel-back-button" type="button" onClick={onBack}>
           <ChevronUp size={16} />
           Back
         </button>
+        {novel.coverImageUrl ? (
+          <NovelCoverMedia
+            novel={novel}
+            className="novel-detail-cover"
+            alt={`Cover of ${novel.title}`}
+            loading="eager"
+          />
+        ) : null}
         <div className="novel-detail-title">
-          <p className="eyebrow">{novel.id}</p>
+          <p className="eyebrow">
+            {novel.isDraft ? "Draft novel" : `${novelVisibilityLabel(novel.visibility)} novel`}
+            {novel.chapterNumber ? ` · Chapter ${novel.chapterNumber}` : ""}
+          </p>
           <h1>{novel.title}</h1>
           <p>{novel.excerpt}</p>
           <button className="creator-mini creator-mini-link novel-author-link" type="button" onClick={() => onOpenProfile(novel.creator.handle)}>
@@ -17602,6 +18547,8 @@ function NovelDetailPage({
           <button
             className={classNames("primary-button", novel.liked && "is-active")}
             type="button"
+            aria-label={`${novel.liked ? "Unlike" : "Like"} ${novel.title}, ${formatCount(novel.likeCount)} likes`}
+            aria-pressed={novel.liked}
             onClick={() => onLikeNovel(novel)}
           >
             <Heart size={17} fill={novel.liked ? "currentColor" : "none"} />
@@ -17610,6 +18557,7 @@ function NovelDetailPage({
           <button
             className={classNames("secondary-button", novel.bookmarked && "is-active")}
             type="button"
+            aria-pressed={novel.bookmarked}
             onClick={() => onBookmarkNovel(novel)}
           >
             <Bookmark size={17} fill={novel.bookmarked ? "currentColor" : "none"} />
@@ -17729,6 +18677,7 @@ function NovelDetailPage({
       </div>
 
       <div className="novel-reading-layout">
+        {renderNovelTocPanel("compact")}
         <div className="novel-body" style={{ fontSize }}>
           <div className="novel-reader-controls" aria-label="Reader controls">
             <button
@@ -17789,7 +18738,7 @@ function NovelDetailPage({
           )}
         </div>
         <aside className="novel-detail-side">
-          <section className="side-panel">
+          <section className="side-panel novel-story-tags-panel">
             <div className="panel-title">
               <NotebookText size={18} />
               Story tags
@@ -17802,31 +18751,9 @@ function NovelDetailPage({
               ))}
             </div>
           </section>
-          {novel.toc.length > 0 ? (
-            <section className="side-panel">
-              <div className="panel-title">
-                <ListOrdered size={18} />
-                Contents
-              </div>
-              <div className="novel-toc">
-                {novel.toc.map((item) => (
-                  <button
-                    className="novel-toc-item"
-                    key={item.id}
-                    type="button"
-                    style={{ paddingLeft: `${(item.level - 1) * 10 + 12}px` }}
-                    onClick={() => {
-                      document.getElementById(item.id)?.scrollIntoView({ behavior: "smooth", block: "start" });
-                    }}
-                  >
-                    {item.text}
-                  </button>
-                ))}
-              </div>
-            </section>
-          ) : null}
+          {renderNovelTocPanel("sidebar")}
           {currentUser ? (
-            <section className="side-panel">
+            <section className="side-panel novel-shelves-panel">
               <div className="panel-title">
                 <FolderOpen size={18} />
                 Reading shelves
@@ -17847,10 +18774,11 @@ function NovelDetailPage({
                   const saved = readingList.novelIds.includes(novel.id);
                   return (
                     <button
-                      className={classNames("novel-shelf-row", saved && "is-active")}
-                      key={readingList.id}
-                      type="button"
-                      onClick={() => void handleToggleReadingList(readingList)}
+                    className={classNames("novel-shelf-row", saved && "is-active")}
+                    key={readingList.id}
+                    type="button"
+                    aria-pressed={saved}
+                    onClick={() => void handleToggleReadingList(readingList)}
                       disabled={readingListSubmitting}
                     >
                       <span>{readingList.title}</span>
@@ -17863,7 +18791,7 @@ function NovelDetailPage({
             </section>
           ) : null}
           {relatedNovels.length ? (
-            <section className="side-panel">
+            <section className="side-panel novel-related-panel">
               <div className="panel-title">
                 <Sparkles size={18} />
                 Related
@@ -17875,7 +18803,9 @@ function NovelDetailPage({
                   type="button"
                   onClick={() => onOpenNovel(relatedNovel.id)}
                 >
-                  <span style={{ background: relatedNovel.coverColor }} />
+                  <span style={{ background: relatedNovel.coverColor }}>
+                    <NovelCoverMedia novel={relatedNovel} fallback={null} />
+                  </span>
                   <strong>{relatedNovel.title}</strong>
                   <small>{relatedNovel.readMinutes} min</small>
                 </button>
@@ -17936,22 +18866,20 @@ function NovelDetailPage({
 
 type IllustrationsPageProps = {
   gallery: GalleryResponse | null;
-  activityData: ActivityResponse | null;
+  loading: boolean;
+  error: string;
+  filtersActive: boolean;
   artworks: Artwork[];
   creators: Creator[];
-  prominentTags: GalleryResponse["tags"];
+  prominentTags: NonNullable<GalleryResponse["tags"]>;
   subscribedTagSet: Set<string>;
-  rankingItems: RankingResponse["rankings"];
   rankingPeriod: RankingPeriod;
-  novelRankingItems: NovelRankingResponse["rankings"];
-  novelRankingPeriod: RankingPeriod;
   matureFilter: MatureFilter;
   sortMode: SortMode;
   feedTitle: string;
   feedMeta: string;
-  totalLikes: number;
-  totalViews: number;
   galleryLoadingMore: boolean;
+  galleryLoadMoreError: string;
   isBookmarksView: boolean;
   onAuthRequired: () => void;
   onPrivacySecurity: () => void;
@@ -17962,35 +18890,33 @@ type IllustrationsPageProps = {
   onToggleTagSubscription: (tag: string) => void;
   onOpenArtwork: (artwork: Artwork) => void;
   onOpenArtworkPage: (artwork: Artwork) => void;
-  onOpenNovel: (novelId: string) => void;
   onBookmark: (artwork: Artwork, visibility?: BookmarkVisibility) => void;
   onOpenProfile: (username: string) => void;
   onLoadMore: () => void;
   onOpenCreatorDiscover: () => void;
   onOpenRankings: () => void;
-  onNovelRankingPeriodChange: (period: RankingPeriod) => void;
   onOpenCollectionDiscover: () => void;
   onOpenSubscriptions: () => void;
+  onCreateArtwork: () => void;
+  onRetry: () => void;
 };
 
 function IllustrationsPage({
   gallery,
-  activityData,
+  loading,
+  error,
+  filtersActive,
   artworks,
   creators,
   prominentTags,
   subscribedTagSet,
-  rankingItems,
   rankingPeriod,
-  novelRankingItems,
-  novelRankingPeriod,
   matureFilter,
   sortMode,
   feedTitle,
   feedMeta,
-  totalLikes,
-  totalViews,
   galleryLoadingMore,
+  galleryLoadMoreError,
   isBookmarksView,
   onAuthRequired,
   onPrivacySecurity,
@@ -18001,345 +18927,361 @@ function IllustrationsPage({
   onToggleTagSubscription,
   onOpenArtwork,
   onOpenArtworkPage,
-  onOpenNovel,
   onBookmark,
   onOpenProfile,
   onLoadMore,
   onOpenCreatorDiscover,
   onOpenRankings,
-  onNovelRankingPeriodChange,
   onOpenCollectionDiscover,
-  onOpenSubscriptions
+  onOpenSubscriptions,
+  onCreateArtwork,
+  onRetry
 }: IllustrationsPageProps) {
-  const featuredArtwork = artworks[0] ?? rankingItems[0]?.artwork ?? null;
-  const topRanking = rankingItems[0];
   const galleryTotal = gallery?.totalCount ?? artworks.length;
-  const activeModeLabel =
-    sortMode === "bookmarks"
-      ? "Bookmark shelf"
-      : sortMode === "subscriptions"
-        ? "Tag watch"
-        : sortMode === "following"
-          ? "Following feed"
-          : sortMode === "popular"
-            ? "Popular feed"
-            : sortMode === "rising"
-              ? "Rising feed"
-              : "Recommended feed";
   const isFollowingView = sortMode === "following";
-  const showHomeNovelRail = sortMode === "latest";
+  const isSubscriptionsView = sortMode === "subscriptions";
+  const hasArtworkContent = artworks.length > 0;
   const followedCreators = creators.filter((creator) => creator.following);
-  const followingSignalCount = artworks.reduce(
-    (total, artwork) => total + artwork.likeCount + artwork.bookmarkCount + artwork.commentCount,
-    0
-  );
-  const heroEyebrow = isFollowingView ? "Following" : "Illustrations";
-  const spotlightLabel = isFollowingView ? "Latest from your watchlist" : "Spotlight";
-  const trendTitle = isFollowingView
-    ? featuredArtwork?.title ?? "Follow creators to start"
-    : topRanking
-      ? `#1 ${topRanking.artwork.title}`
-      : "Ranking opens after likes";
-  const trendMeta = isFollowingView
-    ? featuredArtwork
-      ? `${formatCount(featuredArtwork.likeCount)} likes · ${dateFormat.format(new Date(featuredArtwork.createdAt))}`
-      : "New works from followed creators will land here."
-    : topRanking
-      ? `${formatCount(topRanking.score || topRanking.artwork.likeCount)} recent likes`
-      : "Waiting for new scores.";
-  const trendDisabled = isFollowingView ? !featuredArtwork : !topRanking;
-  const TrendIcon = isFollowingView ? Activity : Trophy;
-  const statItems = isFollowingView
-    ? [
-        { label: "Works", value: formatCount(galleryTotal) },
-        { label: "Creators", value: formatCount(followedCreators.length) },
-        { label: "Tags", value: formatCount(prominentTags.length) },
-        { label: "Signals", value: formatCount(followingSignalCount) }
-      ]
-    : [
-        { label: "Works", value: formatCount(galleryTotal) },
-        { label: "Likes", value: formatCount(totalLikes) },
-        { label: "Views", value: formatCount(totalViews) },
-        { label: "Tags", value: formatCount(prominentTags.length) }
-      ];
-  const showIllustrationSortControl = illustrationSortOptions.some(
-    (option) => option.value === sortMode
-  );
-  const discoveryTiles = isFollowingView
-    ? [
-        {
-          label: "Find creators",
-          value: `${formatCount(followedCreators.length)} followed`,
-          icon: UserPlus,
-          onClick: onOpenCreatorDiscover
-        },
-        {
-          label: rankingPeriod === "weekly" ? "Weekly ranking" : "Daily ranking",
-          value: formatCount(rankingItems.length),
-          icon: Trophy,
-          onClick: onOpenRankings
-        },
-        {
-          label: "Tag watch",
-          value: `${formatCount(prominentTags.length)} live`,
-          icon: Bell,
-          onClick: onOpenSubscriptions
-        },
-        {
-          label: "Public folders",
-          value: "Open",
-          icon: FolderOpen,
-          onClick: onOpenCollectionDiscover
-        }
-      ]
-    : [
-        {
-          label: "Creators",
-          value: formatCount(creators.length),
-          icon: UserPlus,
-          onClick: onOpenCreatorDiscover
-        },
-        {
-          label: rankingPeriod === "weekly" ? "Weekly ranking" : "Daily ranking",
-          value: formatCount(rankingItems.length),
-          icon: Trophy,
-          onClick: onOpenRankings
-        },
-        {
-          label: "Followed tags",
-          value: formatCount(prominentTags.length),
-          icon: Bell,
-          onClick: onOpenSubscriptions
-        },
-        {
-          label: "Public folders",
-          value: "Open",
-          icon: FolderOpen,
-          onClick: onOpenCollectionDiscover
-        }
-      ];
+  const showHomeDiscovery = sortMode === "latest" && !filtersActive;
+  const isSparseHome = showHomeDiscovery && artworks.length > 0 && artworks.length <= 3;
+  const leadArtworkCount = showHomeDiscovery && artworks.length > 12 ? 12 : artworks.length;
+  const leadArtworks = artworks.slice(0, leadArtworkCount);
+  const moreArtworks = artworks.slice(leadArtworkCount);
+  const pageTitle =
+    sortMode === "popular"
+      ? "Popular illustrations"
+      : sortMode === "rising"
+        ? "Rising illustrations"
+        : feedTitle;
+  const sectionTitle = isFollowingView
+    ? "From creators you follow"
+    : isBookmarksView
+      ? "Your saved works"
+      : isSubscriptionsView
+        ? "From tags you follow"
+        : sortMode === "popular"
+          ? "Popular right now"
+          : sortMode === "rising"
+            ? "Works gaining momentum"
+            : "Fresh from the community";
+  const sectionMeta = isFollowingView
+    ? `${formatCount(artworks.length)} works · ${formatCount(followedCreators.length)} followed creators`
+    : `${formatCount(artworks.length)} shown · ${formatCount(galleryTotal)} in this feed`;
+  const discoveryLinks = [
+    {
+      label: rankingPeriod === "weekly" ? "Weekly ranking" : "Daily ranking",
+      description: "See the works gaining attention",
+      icon: Trophy,
+      onClick: onOpenRankings
+    },
+    {
+      label: "Followed tags",
+      description: "Tune a feed around subjects you love",
+      icon: Bell,
+      onClick: onOpenSubscriptions
+    },
+    {
+      label: "Public collections",
+      description: "Browse shelves curated by the community",
+      icon: FolderOpen,
+      onClick: onOpenCollectionDiscover
+    }
+  ];
+  const discoveryPanel = showHomeDiscovery ? (
+    <section className="home-discovery-panel" aria-labelledby="home-discovery-title">
+      <div className="home-discovery-intro">
+        <p className="home-section-index"><Sparkles size={13} /> Make it yours</p>
+        <h3 id="home-discovery-title">Follow the art trail</h3>
+        <p>Creators, tags, and curated shelves make every return visit more personal.</p>
+      </div>
+      <div className="home-discovery-group home-creator-discovery">
+        <div className="home-discovery-group-heading">
+          <strong>Creators to watch</strong>
+          <button type="button" onClick={onOpenCreatorDiscover}>
+            Explore all
+            <ChevronRight size={14} />
+          </button>
+        </div>
+        <div className="home-creator-list">
+          {creators.slice(0, 3).map((creator) => (
+            <button
+              className="home-creator-row"
+              key={creator.id}
+              type="button"
+              onClick={() => onOpenProfile(creator.handle)}
+            >
+              {creator.avatarUrl ? (
+                <img src={creator.avatarUrl} alt="" />
+              ) : (
+                <DefaultAvatar className="home-creator-avatar" name={creator.displayName} />
+              )}
+              <span>
+                <strong>{creator.displayName}</strong>
+                <small>
+                  {creator.following
+                    ? "Following"
+                    : creator.followerCount > 0
+                      ? `${formatCount(creator.followerCount)} followers`
+                      : "New creator"}
+                </small>
+              </span>
+              <ChevronRight size={14} />
+            </button>
+          ))}
+          {creators.length === 0 ? <p className="home-discovery-empty">New creators will appear here.</p> : null}
+        </div>
+      </div>
+      <div className="home-discovery-group home-tag-discovery">
+        <div className="home-discovery-group-heading">
+          <strong>Popular tags</strong>
+          <button type="button" onClick={onOpenSubscriptions}>
+            Manage tags
+            <ChevronRight size={14} />
+          </button>
+        </div>
+        {prominentTags.length > 0 ? (
+          <div className="home-tag-cloud" aria-label="Popular tags">
+            {prominentTags.slice(0, 8).map((tag) => {
+              const subscribed = subscribedTagSet.has(tag.name.toLowerCase());
+              return (
+                <span className="tag-control" key={tag.name}>
+                  <button className="tag-pill" type="button" onClick={() => onOpenTag(tag.name)}>
+                    #{tag.name}
+                    <span>{tag.count}</span>
+                  </button>
+                  <button
+                    className={classNames("tag-follow-button", subscribed && "is-active")}
+                    type="button"
+                    aria-label={`${subscribed ? "Unfollow" : "Follow"} #${tag.name}`}
+                    onClick={() => onToggleTagSubscription(tag.name)}
+                  >
+                    <Bell size={13} />
+                  </button>
+                </span>
+              );
+            })}
+          </div>
+        ) : (
+          <p className="home-discovery-empty">Tags will surface as the gallery grows.</p>
+        )}
+      </div>
+      <div className="home-discovery-links" aria-label="More ways to discover artwork">
+        {discoveryLinks.map(({ label, description, icon: Icon, onClick }) => (
+          <button className="home-discovery-link" type="button" key={label} onClick={onClick}>
+            <span className="home-discovery-link-icon"><Icon size={17} /></span>
+            <span>
+              <strong>{label}</strong>
+              <small>{description}</small>
+            </span>
+            <ChevronRight size={14} />
+          </button>
+        ))}
+      </div>
+    </section>
+  ) : null;
 
   return (
-    <>
-      <section className={classNames("feed-main", !showHomeNovelRail && "is-wide-feed", isFollowingView && "is-following-feed")}>
-        <MatureAccessNotice
-          matureAccess={gallery?.matureAccess ?? null}
-          onLogin={onAuthRequired}
-          onPrivacySecurity={onPrivacySecurity}
-        />
-        <div className={classNames("illustration-hero", isFollowingView && "is-following-feed")}>
-          <div className="section-heading illustration-section-heading">
-            <div>
-              <p className="eyebrow">{heroEyebrow}</p>
-              <h1>{feedTitle}</h1>
-              <p>{feedMeta}</p>
-            </div>
-            <div className="feed-controls illustration-feed-controls">
-              <label className="rating-filter">
-                <Shield size={15} />
-                <select
-                  value={matureFilter}
-                  onChange={(event) => onMatureFilterChange(event.target.value as MatureFilter)}
-                >
-                  {matureFilterOptions.map((option) => (
-                    <option key={option.value} value={option.value}>
-                      {option.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              {showIllustrationSortControl ? (
-                <label className="filter-chip sort-filter">
-                  <Grid3X3 size={15} />
-                  <select
-                    value={sortMode}
-                    onChange={(event) => onSortModeChange(event.target.value as SortMode)}
-                    aria-label="Illustration feed"
-                  >
-                    {illustrationSortOptions.map((option) => (
-                      <option key={option.value} value={option.value}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
-                  <ChevronDown size={15} aria-hidden="true" />
-                </label>
-              ) : null}
-              <button className="filter-reset-button" type="button" onClick={onResetFilters}>
-                Reset
-              </button>
-            </div>
-          </div>
-          <div className="illustration-hero-grid" aria-label="Feed summary">
-            <button
-              className={classNames("spotlight-card", !featuredArtwork && "is-empty")}
-              type="button"
-              disabled={!featuredArtwork}
-              onClick={() => featuredArtwork && onOpenArtwork(featuredArtwork)}
+    <section
+      className={classNames(
+        "feed-main",
+        "is-wide-feed",
+        "illustrations-home",
+        isFollowingView && "is-following-feed"
+      )}
+    >
+      <MatureAccessNotice
+        matureAccess={gallery?.matureAccess ?? null}
+        onLogin={onAuthRequired}
+        onPrivacySecurity={onPrivacySecurity}
+      />
+      <header className="home-feed-header">
+        <div className="home-feed-title">
+          <p className="home-diary-marker"><Sparkles size={14} /> Today · {dateFormat.format(new Date())}</p>
+          <h1>{pageTitle}</h1>
+          <p>{feedMeta}</p>
+        </div>
+        <div className="home-feed-actions">
+          <label className="home-rating-filter">
+            <Shield size={15} />
+            <span>Rating</span>
+            <select
+              value={matureFilter}
+              onChange={(event) => onMatureFilterChange(event.target.value as MatureFilter)}
+              aria-label="Artwork rating"
             >
-              {featuredArtwork ? (
-                <>
-                  <img
-                    src={featuredArtwork.thumbnailUrl}
-                    alt=""
-                    loading="eager"
-                    decoding="async"
-                  />
-                  <span>
-                    <small>{spotlightLabel}</small>
-                    <strong>{featuredArtwork.title}</strong>
-                    <em>by {featuredArtwork.creator.displayName}</em>
-                  </span>
-                </>
-              ) : (
-                <span>
-                  <small>{spotlightLabel}</small>
-                  <strong>No work loaded yet</strong>
-                  <em>{isFollowingView ? "Follow creators to fill this feed." : "Awaiting the first upload."}</em>
-                </span>
-              )}
-            </button>
-            <div className={classNames("feed-stat-panel", isFollowingView && "is-following-feed")}>
-              {statItems.map((item) => (
-                <span key={item.label}>
-                  <strong>{item.value}</strong>
-                  {item.label}
-                </span>
+              {matureFilterOptions.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
               ))}
-            </div>
-            <button
-              className="trend-card"
-              type="button"
-              disabled={trendDisabled}
-              onClick={() => {
-                if (isFollowingView) {
-                  if (featuredArtwork) {
-                    onOpenArtwork(featuredArtwork);
-                  }
-                  return;
-                }
-                if (topRanking) {
-                  onOpenArtwork(topRanking.artwork);
-                }
-              }}
-            >
-              <TrendIcon size={18} />
-              <span>
-                <small>{activeModeLabel}</small>
-                <strong>{trendTitle}</strong>
-                <em>{trendMeta}</em>
-              </span>
+            </select>
+            <ChevronDown size={14} aria-hidden="true" />
+          </label>
+          {filtersActive ? (
+            <button className="home-filter-reset" type="button" onClick={onResetFilters}>
+              <X size={15} />
+              Clear
             </button>
+          ) : null}
+        </div>
+      </header>
+
+      <nav className="home-feed-tabs" aria-label="Illustration feeds">
+        <div className="home-feed-tab-list">
+          {illustrationSortOptions.map(({ value, label, icon: Icon }) => (
+            <button
+              className={classNames("home-feed-tab", sortMode === value && "is-active")}
+              type="button"
+              key={value}
+              aria-pressed={sortMode === value}
+              onClick={() => onSortModeChange(value)}
+            >
+              <Icon size={16} />
+              {label}
+            </button>
+          ))}
+        </div>
+        <button className="home-ranking-link" type="button" onClick={onOpenRankings}>
+          <Trophy size={16} />
+          Rankings
+        </button>
+      </nav>
+
+      <div className="home-section-heading">
+        <div>
+          <p className="home-section-index"><Images size={13} /> Art diary</p>
+          <div className="home-section-title-row">
+            <h2>{sectionTitle}</h2>
+            {showHomeDiscovery ? (
+              <span className="home-section-sticker" aria-hidden="true">New!</span>
+            ) : null}
           </div>
-          {isFollowingView ? (
-            <div className="following-watch-strip" aria-label="Following feed summary">
-              <div className="following-watch-copy">
-                <span className="following-watch-icon">
-                  <UserPlus size={17} />
-                </span>
-                <span>
-                  <strong>Your creator watch</strong>
-                  <small>
-                    {followedCreators.length
-                      ? `${formatCount(followedCreators.length)} creators feeding this page`
-                      : "Follow creators to turn this into a personal feed"}
-                  </small>
-                </span>
-              </div>
-              {followedCreators.length ? (
-                <div className="following-avatar-stack" aria-label="Followed creators">
-                  {followedCreators.slice(0, 5).map((creator) => (
-                    <button
-                      className="following-avatar-button"
-                      key={creator.id}
-                      type="button"
-                      onClick={() => onOpenProfile(creator.handle)}
-                      aria-label={`Open ${creator.displayName}`}
-                    >
-                      {creator.avatarUrl ? (
-                        <img src={creator.avatarUrl} alt="" />
-                      ) : (
-                        <DefaultAvatar
-                          className="following-avatar-fallback"
-                          name={creator.displayName}
-                        />
-                      )}
-                    </button>
-                  ))}
-                </div>
-              ) : null}
-              <button className="secondary-button following-watch-action" type="button" onClick={onOpenCreatorDiscover}>
+          <p>{sectionMeta}</p>
+        </div>
+        {showHomeDiscovery ? (
+          <button className="home-section-action" type="button" onClick={onOpenCreatorDiscover}>
+            Discover creators
+            <ChevronRight size={15} />
+          </button>
+        ) : null}
+      </div>
+
+      {!gallery && loading ? (
+        <div className="feed-state is-loading" role="status" aria-live="polite">
+          <span className="feed-state-indicator" aria-hidden="true" />
+          <strong>Loading illustrations</strong>
+          <p>Fetching the latest works and creators.</p>
+        </div>
+      ) : null}
+      {!gallery && !loading && error ? (
+        <div className="feed-state is-error" role="alert">
+          <Flag size={20} aria-hidden="true" />
+          <strong>Illustrations could not be loaded</strong>
+          <p>{error}</p>
+          <button className="secondary-button" type="button" onClick={onRetry}>
+            Try again
+          </button>
+        </div>
+      ) : null}
+
+      {hasArtworkContent ? (
+        <div className={classNames("home-artwork-layout", isSparseHome && "is-sparse", artworks.length === 1 && "is-single")}>
+          <div className="art-grid home-art-grid" aria-live="polite" aria-busy={loading}>
+            {leadArtworks.map((artwork, index) => (
+              <ArtworkCard
+                key={artwork.id}
+                artwork={artwork}
+                index={index}
+                variant="home"
+                onSelect={onOpenArtwork}
+                onOpenPage={onOpenArtworkPage}
+                onBookmark={onBookmark}
+                onOpenProfile={onOpenProfile}
+              />
+            ))}
+          </div>
+          {isSparseHome ? discoveryPanel : null}
+        </div>
+      ) : null}
+
+      {gallery && !loading && artworks.length === 0 ? (
+        <div className="feed-state empty-content-state">
+          <ImageUp size={22} aria-hidden="true" />
+          <strong>
+            {isBookmarksView
+              ? "No saved illustrations yet"
+              : isFollowingView
+                ? "Your following feed is ready"
+                : isSubscriptionsView
+                  ? "No works from followed tags yet"
+                  : filtersActive
+                    ? "No illustrations match these filters"
+                    : "Be the first to post an illustration"}
+          </strong>
+          <p>
+            {isBookmarksView
+              ? "Bookmark a work to keep it in this private shelf."
+              : isFollowingView
+                ? "Follow artists and their newest approved work will appear here."
+                : isSubscriptionsView
+                  ? "Follow more tags or browse the latest public work."
+                  : filtersActive
+                    ? "Adjust the rating, sort, tag, or search to broaden this gallery."
+                    : "Start the art diary with the first public work."}
+          </p>
+          <div className="feed-state-actions">
+            {isFollowingView ? (
+              <button className="secondary-button" type="button" onClick={onOpenCreatorDiscover}>
                 <UserPlus size={16} />
                 Find creators
               </button>
-            </div>
-          ) : null}
-        </div>
-
-        <div className="discovery-jump-grid" aria-label="Discovery shortcuts">
-          {discoveryTiles.map(({ label, value, icon: Icon, onClick }) => (
-            <button className="discovery-jump-card" type="button" key={label} onClick={onClick}>
-              <Icon size={18} />
-              <span>
-                <strong>{label}</strong>
-                <small>{value}</small>
-              </span>
-            </button>
-          ))}
-        </div>
-
-        <div className="section-heading feed-subheading">
-          <div>
-            <h2>
-              {isFollowingView
-                ? "From creators you follow"
-                : isBookmarksView
-                  ? "Saved works"
-                  : "Browse works"}
-            </h2>
-            <p>
-              {isFollowingView
-                ? `${formatCount(artworks.length)} shown · ${formatCount(followedCreators.length)} followed creators · ${formatCount(prominentTags.length)} live tags`
-                : `${formatCount(artworks.length)} shown · ${formatCount(prominentTags.length)} live tags · ${formatCount(rankingItems.length)} ranked`}
-            </p>
+            ) : isBookmarksView || isSubscriptionsView ? (
+              <button className="secondary-button" type="button" onClick={() => onSortModeChange("latest")}>
+                <Images size={16} />
+                Browse illustrations
+              </button>
+            ) : filtersActive ? (
+              <button className="secondary-button" type="button" onClick={onResetFilters}>
+                Reset filters
+              </button>
+            ) : (
+              <button className="secondary-button" type="button" onClick={onCreateArtwork}>
+                <ImageUp size={16} />
+                Post an illustration
+              </button>
+            )}
           </div>
         </div>
+      ) : null}
 
-        <div className="tag-row" aria-label="Popular tags">
-          {prominentTags.map((tag) => {
-            const subscribed = subscribedTagSet.has(tag.name.toLowerCase());
-            return (
-              <span className="tag-control" key={tag.name}>
-                <button className="tag-pill" type="button" onClick={() => onOpenTag(tag.name)}>
-                  #{tag.name}
-                  <span>{tag.count}</span>
-                </button>
-                <button
-                  className={classNames("tag-follow-button", subscribed && "is-active")}
-                  type="button"
-                  aria-label={`${subscribed ? "Unfollow" : "Follow"} #${tag.name}`}
-                  onClick={() => onToggleTagSubscription(tag.name)}
-                >
-                  <Bell size={13} />
-                </button>
-              </span>
-            );
-          })}
-        </div>
+      {showHomeDiscovery && !isSparseHome ? discoveryPanel : null}
 
-        <div className="art-grid" aria-live="polite">
-          {artworks.map((artwork, index) => (
-            <ArtworkCard
-              key={artwork.id}
-              artwork={artwork}
-              index={index}
-              onSelect={onOpenArtwork}
-              onOpenPage={onOpenArtworkPage}
-              onBookmark={onBookmark}
-              onOpenProfile={onOpenProfile}
-            />
-          ))}
-        </div>
+      {moreArtworks.length > 0 ? (
+        <section className="home-more-works" aria-labelledby="home-more-works-title">
+          <div className="home-section-heading is-compact">
+            <div>
+              <p className="home-section-index"><Sparkles size={13} /> Fresh pages</p>
+              <h2 id="home-more-works-title">More from NEHub</h2>
+              <p>Fresh public works from across the community.</p>
+            </div>
+          </div>
+          <div className="art-grid home-art-grid" aria-live="polite" aria-busy={loading}>
+            {moreArtworks.map((artwork, index) => (
+              <ArtworkCard
+                key={artwork.id}
+                artwork={artwork}
+                index={leadArtworkCount + index}
+                variant="home"
+                onSelect={onOpenArtwork}
+                onOpenPage={onOpenArtworkPage}
+                onBookmark={onBookmark}
+                onOpenProfile={onOpenProfile}
+              />
+            ))}
+          </div>
+        </section>
+      ) : null}
+
         {gallery?.nextCursor ? (
           <div className="load-more-row">
             <button
@@ -18350,40 +19292,27 @@ function IllustrationsPage({
             >
               {galleryLoadingMore ? "Loading" : "Load more"}
               <span>
-                {formatCount(artworks.length)} / {formatCount(gallery.totalCount)}
+                {formatCount(artworks.length)} / {formatCount(gallery.totalCount ?? artworks.length)}
               </span>
             </button>
+            {galleryLoadMoreError ? (
+              <div className="load-more-error" role="alert">
+                <span>{galleryLoadMoreError}</span>
+                <button className="text-button" type="button" onClick={onLoadMore}>
+                  Try again
+                </button>
+              </div>
+            ) : null}
           </div>
         ) : null}
-        {artworks.length === 0 ? (
-          <p className={classNames("empty-feed", isFollowingView && "is-following-feed")}>
-            {isBookmarksView
-              ? "Saved works will appear here."
-              : isFollowingView
-                ? "Follow creators to build this page. Their latest approved works will appear here."
-              : "No artwork matches this view yet."}
-          </p>
-        ) : null}
-      </section>
-      {showHomeNovelRail ? (
-        <NovelRecommendationRail
-          activityData={activityData}
-          className="home-novel-right-rail"
-          rankingItems={novelRankingItems}
-          rankingPeriod={novelRankingPeriod}
-          onRankingPeriodChange={onNovelRankingPeriodChange}
-          onOpenArtwork={onOpenArtwork}
-          onOpenNovel={onOpenNovel}
-          onOpenProfile={onOpenProfile}
-        />
-      ) : null}
-    </>
+    </section>
   );
 }
 
 type ArtworkCardProps = {
   artwork: Artwork;
   index: number;
+  variant?: "default" | "home";
   onSelect: (artwork: Artwork) => void;
   onOpenPage?: (artwork: Artwork) => void;
   onBookmark: (artwork: Artwork, visibility?: BookmarkVisibility) => void;
@@ -18393,6 +19322,7 @@ type ArtworkCardProps = {
 function ArtworkCard({
   artwork,
   index,
+  variant = "default",
   onSelect,
   onOpenPage,
   onBookmark,
@@ -18405,7 +19335,7 @@ function ArtworkCard({
 
   return (
     <article
-      className="art-card"
+      className={classNames("art-card", variant === "home" && "is-home-art-card")}
       style={{ animationDelay: `${Math.min(index * 26, 220)}ms` }}
     >
       <button
@@ -18414,11 +19344,9 @@ function ArtworkCard({
         onClick={() => onSelect(artwork)}
         aria-label={`Open ${artwork.title}`}
       >
-        <img
+        <ArtworkMedia
           src={artwork.thumbnailUrl}
           alt={artwork.title}
-          loading="lazy"
-          decoding="async"
         />
         {artwork.images.length > 1 ? (
           <span className="image-count-badge">
@@ -18426,7 +19354,9 @@ function ArtworkCard({
             {artwork.images.length}
           </span>
         ) : null}
-        {primaryTag ? <span className="image-tag-badge">#{primaryTag}</span> : null}
+        {variant === "default" && primaryTag ? (
+          <span className="image-tag-badge">#{primaryTag}</span>
+        ) : null}
         {artwork.matureRating !== "general" ? (
           <span className={classNames("rating-badge", `is-${artwork.matureRating}`)}>
             {matureRatingLabel(artwork.matureRating)}
@@ -18442,22 +19372,34 @@ function ArtworkCard({
             {artwork.reviewStatus}
           </span>
         ) : null}
-        <span className="image-hover-action" aria-hidden="true">
-          <Eye size={15} />
-          View
-        </span>
-        <span className="image-signal-strip" aria-hidden="true">
-          <span>
-            <Heart size={13} />
-            {formatCount(artwork.likeCount)}
-          </span>
-          <span>
-            <MessageCircle size={13} />
-            {formatCount(artwork.commentCount)}
-          </span>
-        </span>
+        {variant === "default" ? (
+          <>
+            <span className="image-hover-action" aria-hidden="true">
+              <Eye size={15} />
+              View
+            </span>
+            <span className="image-signal-strip" aria-hidden="true">
+              <span>
+                <Heart size={13} />
+                {formatCount(artwork.likeCount)}
+              </span>
+              <span>
+                <MessageCircle size={13} />
+                {formatCount(artwork.commentCount)}
+              </span>
+            </span>
+          </>
+        ) : null}
       </button>
       <div className="art-card-body">
+        {variant === "home" ? (
+          <div className="home-art-card-meta">
+            <time dateTime={artwork.createdAt}>
+              {dateFormat.format(new Date(artwork.createdAt))}
+            </time>
+            <span aria-hidden="true">Entry #{String(index + 1).padStart(2, "0")}</span>
+          </div>
+        ) : null}
         <a
           className="art-title-button"
           href={artworkPath}
@@ -18478,11 +19420,13 @@ function ArtworkCard({
         >
           {artwork.title}
         </a>
-        <div className="art-card-microline" aria-label="Artwork summary">
-          <span>{artwork.images.length > 1 ? `${artwork.images.length} pages` : "Single"}</span>
-          <span>{formatCount(artworkEngagement)} signals</span>
-          <span>{dateFormat.format(new Date(artwork.createdAt))}</span>
-        </div>
+        {variant === "default" ? (
+          <div className="art-card-microline" aria-label="Artwork summary">
+            <span>{artwork.images.length > 1 ? `${artwork.images.length} pages` : "Single"}</span>
+            <span>{formatCount(artworkEngagement)} signals</span>
+            <span>{dateFormat.format(new Date(artwork.createdAt))}</span>
+          </div>
+        ) : null}
         <button className="creator-mini creator-mini-link" type="button" onClick={() => onOpenProfile(artwork.creator.handle)}>
           {artwork.creator.avatarUrl ? (
             <img src={artwork.creator.avatarUrl} alt="" />
@@ -18491,7 +19435,7 @@ function ArtworkCard({
           )}
           <span>{artwork.creator.displayName}</span>
         </button>
-        {artwork.tags.length > 1 ? (
+        {variant === "default" && artwork.tags.length > 1 ? (
           <div className="art-card-tags" aria-label="Artwork tags">
             {artwork.tags.slice(0, 3).map((tag) => (
               <span key={tag}>#{tag}</span>
@@ -18504,10 +19448,12 @@ function ArtworkCard({
           <Heart size={14} fill={artwork.liked ? "currentColor" : "none"} />
           {formatCount(artwork.likeCount)}
         </span>
-        <span>
-          <Bookmark size={14} />
-          {formatCount(artwork.bookmarkCount)}
-        </span>
+        {variant === "default" ? (
+          <span>
+            <Bookmark size={14} />
+            {formatCount(artwork.bookmarkCount)}
+          </span>
+        ) : null}
         <span>
           <Eye size={14} />
           {formatCount(artwork.viewCount)}
@@ -18529,10 +19475,12 @@ type ArtworkDialogProps = {
   detail: ArtworkResponse | null;
   fallbackArtwork: Artwork;
   loading: boolean;
+  error?: string;
   presentation?: "modal" | "page";
   currentUser: AuthUser | null;
   matureAccess: MatureAccess | null;
   onClose: () => void;
+  onRetry?: () => void;
   onLike: (artwork: Artwork) => void;
   onBookmark: (artwork: Artwork, visibility?: BookmarkVisibility) => void;
   onDelete: (artwork: Artwork) => void;
@@ -18579,10 +19527,12 @@ function ArtworkDialog({
   detail,
   fallbackArtwork,
   loading,
+  error = "",
   presentation = "modal",
   currentUser,
   matureAccess,
   onClose,
+  onRetry,
   onLike,
   onBookmark,
   onDelete,
@@ -18610,6 +19560,10 @@ function ArtworkDialog({
   onOpenProfile
 }: ArtworkDialogProps) {
   const artwork = detail?.artwork ?? fallbackArtwork;
+  const dialogRef = useRef<HTMLElement | null>(null);
+  const isModal = presentation === "modal";
+  const dialogTitleId = `artwork-dialog-title-${artwork.id}`;
+  useDialogLifecycle(isModal, dialogRef, onClose, false, true);
   const [commentBody, setCommentBody] = useState("");
   const [replyTarget, setReplyTarget] = useState<Comment | null>(null);
   const [commentMessage, setCommentMessage] = useState("");
@@ -19235,534 +20189,569 @@ function ArtworkDialog({
   };
 
   const content = (
-    <section className={classNames("art-modal", presentation === "page" && "artwork-page")}>
-      <button className="close-button" type="button" onClick={onClose} aria-label={presentation === "page" ? "Back to feed" : "Close"}>
-          <X size={20} />
-        </button>
-        <div className={classNames("modal-art-stage", artworkImages.length > 1 && "is-series")}>
-          <div className="artwork-stage-ribbon" aria-label="Artwork page count">
-            <Images size={15} />
-            <span>
-              <strong>{formatCount(artworkImages.length)}</strong>
-              <small>{artworkImages.length === 1 ? "page" : "pages"}</small>
-            </span>
-          </div>
-          {artworkImages.map((image, index) => (
-            <figure className="modal-art-frame" key={image.id}>
-              <img src={image.imageUrl} alt={artwork.title} />
-              {artworkImages.length > 1 ? (
-                <figcaption>
-                  {index + 1} / {artworkImages.length}
-                </figcaption>
-              ) : null}
-            </figure>
-          ))}
+    <section
+      ref={dialogRef}
+      className={classNames("art-modal", presentation === "page" && "artwork-page")}
+      role={isModal ? "dialog" : undefined}
+      aria-modal={isModal ? "true" : undefined}
+      aria-labelledby={isModal ? dialogTitleId : undefined}
+      tabIndex={isModal ? -1 : undefined}
+    >
+      <button
+        className="close-button"
+        type="button"
+        onClick={onClose}
+        aria-label={presentation === "page" ? "Back to feed" : "Close quick view"}
+        data-dialog-initial-focus={isModal ? "true" : undefined}
+      >
+        <X size={20} />
+      </button>
+      <div className={classNames("modal-art-stage", artworkImages.length > 1 && "is-series")}>
+        <div className="artwork-stage-ribbon" aria-label="Artwork page count">
+          <Images size={15} />
+          <span>
+            <strong>{formatCount(artworkImages.length)}</strong>
+            <small>{artworkImages.length === 1 ? "page" : "pages"}</small>
+          </span>
         </div>
-        <aside className="modal-detail">
-          <button className="artist-block artist-block-link" type="button" onClick={() => onOpenProfile(artwork.creator.handle)}>
-            {artwork.creator.avatarUrl ? (
-              <img src={artwork.creator.avatarUrl} alt="" />
-            ) : (
-              <DefaultAvatar className="artist-block-avatar" name={artwork.creator.displayName} />
-            )}
-            <div>
-              <strong>{artwork.creator.displayName}</strong>
-              <span>@{artwork.creator.handle}</span>
-              <small>{formatCount(artwork.creator.followerCount)} followers</small>
-            </div>
-          </button>
-          <h2>{artwork.title}</h2>
-          {artwork.visibility !== "public" ? (
-            <span className={classNames("rating-badge visibility-badge", `is-${artwork.visibility}`)}>
-              {artworkVisibilityLabel(artwork.visibility)}
-            </span>
-          ) : null}
-          {artwork.reviewStatus !== "approved" ? (
-            <span className={classNames("rating-badge visibility-badge", `is-review-${artwork.reviewStatus}`)}>
-              {artwork.reviewStatus}
-            </span>
-          ) : null}
-          <div className="artwork-detail-strip" aria-label="Artwork details">
-            {artworkMetaItems.map(({ label, value, icon: Icon }) => (
-              <span key={label}>
-                <Icon size={15} />
-                <small>{label}</small>
-                <strong>{value}</strong>
-              </span>
-            ))}
-          </div>
-          <div className="artwork-signal-strip" aria-label="Artwork engagement">
-            {artworkSignalItems.map(({ label, value, icon: Icon }) => (
-              <span key={label}>
-                <Icon size={15} fill={label === "Likes" && artwork.liked ? "currentColor" : "none"} />
-                <strong>{value}</strong>
-                <small>{label}</small>
-              </span>
-            ))}
-          </div>
-          <p>{artwork.caption}</p>
-          <div className="tag-row modal-tags">
-            {artwork.tags.map((tag) => (
-              <span className="tag-pill" key={tag}>
-                #{tag}
-              </span>
-            ))}
-          </div>
-          <div className="modal-actions">
-            <button
-              className={classNames("primary-button", artwork.liked && "is-active")}
-              type="button"
-              onClick={() => onLike(artwork)}
-            >
-              <Heart size={17} fill={artwork.liked ? "currentColor" : "none"} />
-              {formatCount(artwork.likeCount)}
-            </button>
-            <button
-              className={classNames("secondary-button", artwork.bookmarked && "is-active")}
-              type="button"
-              onClick={() => onBookmark(artwork, artwork.bookmarked ? undefined : "public")}
-            >
-              <Bookmark size={17} fill={artwork.bookmarked ? "currentColor" : "none"} />
-              {artwork.bookmarked ? "Bookmarked" : "Bookmark"}
-              <span>{formatCount(artwork.bookmarkCount)}</span>
-            </button>
-            <span className="modal-stat-pill">
-              <Eye size={16} />
-              {formatCount(artwork.viewCount)} views
-            </span>
-            {canManageArtwork ? (
-              <>
-                <button className="secondary-button" type="button" onClick={() => setEditing((value) => !value)}>
-                  <Settings size={17} />
-                  Edit
-                </button>
-              </>
+        {artworkImages.map((image, index) => (
+          <figure className="modal-art-frame" key={image.id}>
+            <ArtworkMedia
+              src={image.imageUrl}
+              alt={`${artwork.title}, page ${index + 1}`}
+              loading={index === 0 ? "eager" : "lazy"}
+              style={{
+                backgroundColor: image.dominantColor,
+                aspectRatio: `${Math.max(1, image.width)} / ${Math.max(1, image.height)}`
+              }}
+            />
+            {artworkImages.length > 1 ? (
+              <figcaption>
+                {index + 1} / {artworkImages.length}
+              </figcaption>
             ) : null}
-            {canReportArtwork ? (
-              <button className="secondary-button" type="button" onClick={() => openReportForm("artwork")}>
-                <Flag size={17} />
-                Report
+          </figure>
+        ))}
+      </div>
+      <aside className="modal-detail">
+        <button
+          className="artist-block artist-block-link"
+          type="button"
+          onClick={() => onOpenProfile(artwork.creator.handle)}
+        >
+          {artwork.creator.avatarUrl ? (
+            <img src={artwork.creator.avatarUrl} alt="" />
+          ) : (
+            <DefaultAvatar className="artist-block-avatar" name={artwork.creator.displayName} />
+          )}
+          <div>
+            <strong>{artwork.creator.displayName}</strong>
+            <span>@{artwork.creator.handle}</span>
+            <small>{formatCount(artwork.creator.followerCount)} followers</small>
+          </div>
+        </button>
+        <h2 id={dialogTitleId}>{artwork.title}</h2>
+        {error ? (
+          <div className="detail-inline-error" role="alert">
+            <Flag size={17} aria-hidden="true" />
+            <span>
+              <strong>Some artwork details are unavailable</strong>
+              <small>{error}</small>
+            </span>
+            {onRetry ? (
+              <button className="text-button" type="button" onClick={onRetry}>
+                Try again
               </button>
             ) : null}
           </div>
-          {reportMessage ? <p className="auth-inline-message">{reportMessage}</p> : null}
-          {reportingTarget === "artwork"
-            ? renderReportForm("this artwork", handleArtworkReportSubmit)
-            : null}
-          {editMessage ? <p className="auth-inline-message">{editMessage}</p> : null}
-          {editing ? (
-            <form className="artwork-edit-form" onSubmit={handleEditSubmit}>
-              <label>
-                Title
-                <input
-                  value={editForm.title}
-                  minLength={2}
-                  maxLength={120}
-                  onChange={(event) =>
-                    setEditForm((current) => ({ ...current, title: event.target.value }))
-                  }
-                  required
-                />
-              </label>
-              <label>
-                Caption
-                <textarea
-                  value={editForm.caption}
-                  maxLength={800}
-                  rows={4}
-                  onChange={(event) =>
-                    setEditForm((current) => ({ ...current, caption: event.target.value }))
-                  }
-                />
-              </label>
-              <TagChipEditor
-                active={editing}
-                label="Tags"
-                tags={editTags}
-                onTagsChange={(nextTags) =>
-                  setEditForm((current) => ({ ...current, tags: nextTags.join(", ") }))
+        ) : null}
+        {artwork.visibility !== "public" ? (
+          <span className={classNames("rating-badge visibility-badge", `is-${artwork.visibility}`)}>
+            {artworkVisibilityLabel(artwork.visibility)}
+          </span>
+        ) : null}
+        {artwork.reviewStatus !== "approved" ? (
+          <span className={classNames("rating-badge visibility-badge", `is-review-${artwork.reviewStatus}`)}>
+            {artwork.reviewStatus}
+          </span>
+        ) : null}
+        <div className="artwork-detail-strip" aria-label="Artwork details">
+          {artworkMetaItems.map(({ label, value, icon: Icon }) => (
+            <span key={label}>
+              <Icon size={15} />
+              <small>{label}</small>
+              <strong>{value}</strong>
+            </span>
+          ))}
+        </div>
+        <div className="artwork-signal-strip" aria-label="Artwork engagement">
+          {artworkSignalItems.map(({ label, value, icon: Icon }) => (
+            <span key={label}>
+              <Icon size={15} fill={label === "Likes" && artwork.liked ? "currentColor" : "none"} />
+              <strong>{value}</strong>
+              <small>{label}</small>
+            </span>
+          ))}
+        </div>
+        <p>{artwork.caption}</p>
+        <div className="tag-row modal-tags">
+          {artwork.tags.map((tag) => (
+            <span className="tag-pill" key={tag}>
+              #{tag}
+            </span>
+          ))}
+        </div>
+        <div className="modal-actions">
+          <button
+            className={classNames("primary-button", artwork.liked && "is-active")}
+            type="button"
+            onClick={() => onLike(artwork)}
+          >
+            <Heart size={17} fill={artwork.liked ? "currentColor" : "none"} />
+            {formatCount(artwork.likeCount)}
+          </button>
+          <button
+            className={classNames("secondary-button", artwork.bookmarked && "is-active")}
+            type="button"
+            onClick={() => onBookmark(artwork, artwork.bookmarked ? undefined : "public")}
+          >
+            <Bookmark size={17} fill={artwork.bookmarked ? "currentColor" : "none"} />
+            {artwork.bookmarked ? "Bookmarked" : "Bookmark"}
+            <span>{formatCount(artwork.bookmarkCount)}</span>
+          </button>
+          <span className="modal-stat-pill">
+            <Eye size={16} />
+            {formatCount(artwork.viewCount)} views
+          </span>
+          {canManageArtwork ? (
+            <>
+              <button className="secondary-button" type="button" onClick={() => setEditing((value) => !value)}>
+                <Settings size={17} />
+                Edit
+              </button>
+            </>
+          ) : null}
+          {canReportArtwork ? (
+            <button className="secondary-button" type="button" onClick={() => openReportForm("artwork")}>
+              <Flag size={17} />
+              Report
+            </button>
+          ) : null}
+        </div>
+        {reportMessage ? <p className="auth-inline-message">{reportMessage}</p> : null}
+        {reportingTarget === "artwork"
+          ? renderReportForm("this artwork", handleArtworkReportSubmit)
+          : null}
+        {editMessage ? <p className="auth-inline-message">{editMessage}</p> : null}
+        {editing ? (
+          <form className="artwork-edit-form" onSubmit={handleEditSubmit}>
+            <label>
+              Title
+              <input
+                value={editForm.title}
+                minLength={2}
+                maxLength={120}
+                onChange={(event) =>
+                  setEditForm((current) => ({ ...current, title: event.target.value }))
+                }
+                required
+              />
+            </label>
+            <label>
+              Caption
+              <textarea
+                value={editForm.caption}
+                maxLength={800}
+                rows={4}
+                onChange={(event) =>
+                  setEditForm((current) => ({ ...current, caption: event.target.value }))
                 }
               />
-              {artworkImages.length > 1 ? (
-                <section className="image-order-editor" aria-label="Image order">
-                  <div className="image-order-header">
-                    <strong>Image order</strong>
-                    <span>Cover: page 1</span>
-                  </div>
-                  <div className="image-order-list">
-                    {orderedEditImages.map((image, index) => (
-                      <div className="image-order-row" key={image.id}>
-                        <img
-                          src={image.thumbnailUrl}
-                          alt=""
-                          loading="lazy"
-                          decoding="async"
-                        />
-                        <div>
-                          <strong>Page {index + 1}</strong>
-                          <small>
-                            {image.width} x {image.height}
-                          </small>
-                        </div>
-                        <div className="image-order-actions">
-                          <button
-                            className="icon-button"
-                            type="button"
-                            aria-label={`Move page ${index + 1} earlier`}
-                            onClick={() => moveEditImage(image.id, -1)}
-                            disabled={index === 0 || imageMutationSubmitting}
-                          >
-                            <ChevronUp size={15} />
-                          </button>
-                          <button
-                            className="icon-button"
-                            type="button"
-                            aria-label={`Move page ${index + 1} later`}
-                            onClick={() => moveEditImage(image.id, 1)}
-                            disabled={
-                              index === orderedEditImages.length - 1 || imageMutationSubmitting
-                            }
-                          >
-                            <ChevronDown size={15} />
-                          </button>
-                          <button
-                            className="icon-button danger-icon-button"
-                            type="button"
-                            aria-label={`Remove page ${index + 1}`}
-                            onClick={() => void handleImageDelete(image, index)}
-                            disabled={imageMutationSubmitting}
-                          >
-                            <Trash2 size={15} />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                  <button
-                    className="secondary-button"
-                    type="button"
-                    onClick={() => void handleImageOrderSave()}
-                    disabled={!imageOrderChanged || imageMutationSubmitting}
-                  >
-                    <ListOrdered size={16} />
-                    {imageOrderSubmitting ? "Saving order" : "Save image order"}
-                  </button>
-                </section>
-              ) : null}
-              <section className="image-add-editor" aria-label="Add images">
+            </label>
+            <TagChipEditor
+              active={editing}
+              label="Tags"
+              tags={editTags}
+              onTagsChange={(nextTags) =>
+                setEditForm((current) => ({ ...current, tags: nextTags.join(", ") }))
+              }
+            />
+            {artworkImages.length > 1 ? (
+              <section className="image-order-editor" aria-label="Image order">
                 <div className="image-order-header">
-                  <strong>Add pages</strong>
-                  <span>
-                    {remainingImageSlots} / {artworkRemainingImageSlots} slots left
-                  </span>
+                  <strong>Image order</strong>
+                  <span>Cover: page 1</span>
                 </div>
-                {accountStorage ? (
-                  <div
-                    className={classNames(
-                      "storage-status",
-                      accountStorage.remainingImages === 0 && "is-over-limit"
-                    )}
-                  >
-                    <HardDrive size={18} />
-                    <span>
-                      <strong>
-                        {formatCount(accountStorage.remainingImages)} /{" "}
-                        {formatCount(accountStorage.imageLimit)} image slots available
-                      </strong>
-                      <small>
-                        {formatCount(accountStorage.usedImages)} used ·{" "}
-                        {formatCount(accountStorage.siteCredits)} credits ·{" "}
-                        {formatCount(accountStorage.creditUnlockedSlots)} paid slots ·{" "}
-                        {formatCount(accountStorage.bonusSlots)} bonus
-                      </small>
-                    </span>
-                    <button
-                      className="secondary-button storage-unlock-button"
-                      type="button"
-                      onClick={() => void handleStorageUnlock()}
-                      disabled={!canUnlockStorageSlot || storageUnlocking || imageMutationSubmitting}
-                      aria-label={`Spend ${accountStorage.creditsPerSlot} credits to unlock an image slot`}
-                    >
-                      <Sparkles size={15} />
-                      {storageUnlocking
-                        ? "Unlocking"
-                        : `Spend ${formatCount(accountStorage.creditsPerSlot)}`}
-                    </button>
-                  </div>
-                ) : null}
-                <div className="image-add-actions">
-                  <button
-                    className="file-picker"
-                    type="button"
-                    onClick={() => imageAddInputRef.current?.click()}
-                    disabled={remainingImageSlots === 0 || imageMutationSubmitting}
-                  >
-                    <ImageUp size={16} />
-                    {remainingImageSlots === 0 ? "Image limit reached" : imageAddLabel}
-                  </button>
-                  <input
-                    ref={imageAddInputRef}
-                    className="visually-hidden"
-                    type="file"
-                    accept="image/*"
-                    multiple
-                    onChange={(event) => {
-                      const files = Array.from(event.target.files ?? []).slice(
-                        0,
-                        remainingImageSlots
-                      );
-                      setImageAddFiles(files);
-                    }}
-                  />
-                  <button
-                    className="secondary-button"
-                    type="button"
-                    onClick={() => void handleImageAddSubmit()}
-                    disabled={
-                      imageAddFiles.length === 0 ||
-                      remainingImageSlots === 0 ||
-                      imageMutationSubmitting
-                    }
-                  >
-                    <ImageUp size={16} />
-                    {imageAddSubmitting ? "Adding" : "Add pages"}
-                  </button>
-                </div>
-              </section>
-              <label>
-                Mature rating
-                <select
-                  value={editForm.matureRating}
-                  onChange={(event) =>
-                    setEditForm((current) => ({
-                      ...current,
-                      matureRating: event.target.value as MatureRating
-                    }))
-                  }
-                >
-                  <option value="general">General</option>
-                  <option value="restricted" disabled={!canSelectMatureRating}>
-                    Restricted
-                  </option>
-                  <option value="adult" disabled={!canSelectMatureRating}>
-                    Adult
-                  </option>
-                </select>
-              </label>
-              <label>
-                Visibility
-                <select
-                  value={editForm.visibility}
-                  onChange={(event) =>
-                    setEditForm((current) => ({
-                      ...current,
-                      visibility: event.target.value as ArtworkVisibility
-                    }))
-                  }
-                >
-                  {novelVisibilityOptions.map((option) => (
-                    <option key={option.value} value={option.value}>
-                      {option.label}
-                    </option>
+                <div className="image-order-list">
+                  {orderedEditImages.map((image, index) => (
+                    <div className="image-order-row" key={image.id}>
+                      <ArtworkMedia
+                        src={image.thumbnailUrl}
+                        alt=""
+                      />
+                      <div>
+                        <strong>Page {index + 1}</strong>
+                        <small>
+                          {image.width} x {image.height}
+                        </small>
+                      </div>
+                      <div className="image-order-actions">
+                        <button
+                          className="icon-button"
+                          type="button"
+                          aria-label={`Move page ${index + 1} earlier`}
+                          onClick={() => moveEditImage(image.id, -1)}
+                          disabled={index === 0 || imageMutationSubmitting}
+                        >
+                          <ChevronUp size={15} />
+                        </button>
+                        <button
+                          className="icon-button"
+                          type="button"
+                          aria-label={`Move page ${index + 1} later`}
+                          onClick={() => moveEditImage(image.id, 1)}
+                          disabled={
+                            index === orderedEditImages.length - 1 || imageMutationSubmitting
+                          }
+                        >
+                          <ChevronDown size={15} />
+                        </button>
+                        <button
+                          className="icon-button danger-icon-button"
+                          type="button"
+                          aria-label={`Remove page ${index + 1}`}
+                          onClick={() => void handleImageDelete(image, index)}
+                          disabled={imageMutationSubmitting}
+                        >
+                          <Trash2 size={15} />
+                        </button>
+                      </div>
+                    </div>
                   ))}
-                </select>
-              </label>
-              <div className="settings-actions">
-                <button className="primary-button" type="submit" disabled={editSubmitting}>
-                  <Settings size={17} />
-                  {editSubmitting ? "Saving" : "Save changes"}
+                </div>
+                <button
+                  className="secondary-button"
+                  type="button"
+                  onClick={() => void handleImageOrderSave()}
+                  disabled={!imageOrderChanged || imageMutationSubmitting}
+                >
+                  <ListOrdered size={16} />
+                  {imageOrderSubmitting ? "Saving order" : "Save image order"}
                 </button>
-                <button className="secondary-button" type="button" onClick={() => setEditing(false)}>
-                  Cancel
+              </section>
+            ) : null}
+            <section className="image-add-editor" aria-label="Add images">
+              <div className="image-order-header">
+                <strong>Add pages</strong>
+                <span>
+                  {remainingImageSlots} / {artworkRemainingImageSlots} slots left
+                </span>
+              </div>
+              {accountStorage ? (
+                <div
+                  className={classNames(
+                    "storage-status",
+                    accountStorage.remainingImages === 0 && "is-over-limit"
+                  )}
+                >
+                  <HardDrive size={18} />
+                  <span>
+                    <strong>
+                      {formatCount(accountStorage.remainingImages)} /{" "}
+                      {formatCount(accountStorage.imageLimit)} image slots available
+                    </strong>
+                    <small>
+                      {formatCount(accountStorage.usedImages)} used ·{" "}
+                      {formatCount(accountStorage.siteCredits)} credits ·{" "}
+                      {formatCount(accountStorage.creditUnlockedSlots)} paid slots ·{" "}
+                      {formatCount(accountStorage.bonusSlots)} bonus
+                    </small>
+                  </span>
+                  <button
+                    className="secondary-button storage-unlock-button"
+                    type="button"
+                    onClick={() => void handleStorageUnlock()}
+                    disabled={!canUnlockStorageSlot || storageUnlocking || imageMutationSubmitting}
+                    aria-label={`Spend ${accountStorage.creditsPerSlot} credits to unlock an image slot`}
+                  >
+                    <Sparkles size={15} />
+                    {storageUnlocking
+                      ? "Unlocking"
+                      : `Spend ${formatCount(accountStorage.creditsPerSlot)}`}
+                  </button>
+                </div>
+              ) : null}
+              <div className="image-add-actions">
+                <button
+                  className="file-picker"
+                  type="button"
+                  onClick={() => imageAddInputRef.current?.click()}
+                  disabled={remainingImageSlots === 0 || imageMutationSubmitting}
+                >
+                  <ImageUp size={16} />
+                  {remainingImageSlots === 0 ? "Image limit reached" : imageAddLabel}
                 </button>
-                <button className="danger-button" type="button" onClick={() => onDelete(artwork)}>
-                  <Trash2 size={17} />
-                  Delete
+                <input
+                  ref={imageAddInputRef}
+                  className="visually-hidden"
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  onChange={(event) => {
+                    const files = Array.from(event.target.files ?? []).slice(
+                      0,
+                      remainingImageSlots
+                    );
+                    setImageAddFiles(files);
+                  }}
+                />
+                <button
+                  className="secondary-button"
+                  type="button"
+                  onClick={() => void handleImageAddSubmit()}
+                  disabled={
+                    imageAddFiles.length === 0 ||
+                    remainingImageSlots === 0 ||
+                    imageMutationSubmitting
+                  }
+                >
+                  <ImageUp size={16} />
+                  {imageAddSubmitting ? "Adding" : "Add pages"}
                 </button>
               </div>
+            </section>
+            <label>
+              Mature rating
+              <select
+                value={editForm.matureRating}
+                onChange={(event) =>
+                  setEditForm((current) => ({
+                    ...current,
+                    matureRating: event.target.value as MatureRating
+                  }))
+                }
+              >
+                <option value="general">General</option>
+                <option value="restricted" disabled={!canSelectMatureRating}>
+                  Restricted
+                </option>
+                <option value="adult" disabled={!canSelectMatureRating}>
+                  Adult
+                </option>
+              </select>
+            </label>
+            <label>
+              Visibility
+              <select
+                value={editForm.visibility}
+                onChange={(event) =>
+                  setEditForm((current) => ({
+                    ...current,
+                    visibility: event.target.value as ArtworkVisibility
+                  }))
+                }
+              >
+                {novelVisibilityOptions.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="settings-actions">
+              <button className="primary-button" type="submit" disabled={editSubmitting}>
+                <Settings size={17} />
+                {editSubmitting ? "Saving" : "Save changes"}
+              </button>
+              <button className="secondary-button" type="button" onClick={() => setEditing(false)}>
+                Cancel
+              </button>
+              <button className="danger-button" type="button" onClick={() => onDelete(artwork)}>
+                <Trash2 size={17} />
+                Delete
+              </button>
+            </div>
+          </form>
+        ) : null}
+        {currentUser ? (
+          <section className="collection-control">
+            <div className="panel-title">
+              <Grid3X3 size={18} />
+              Collections
+            </div>
+            <form className="collection-create-form" onSubmit={handleCreateCollectionSubmit}>
+              <input
+                value={collectionName}
+                minLength={2}
+                maxLength={60}
+                onChange={(event) => setCollectionName(event.target.value)}
+                placeholder="New folder"
+                required
+              />
+              <button className="secondary-button" type="submit" disabled={collectionSubmitting}>
+                Add
+              </button>
+            </form>
+            <div className="collection-list">
+              {collections.map((collection) => {
+                const saved = collection.artworkIds.includes(artwork.id);
+                return (
+                  <span className="collection-row-group" key={collection.id}>
+                    <button
+                      className={classNames("collection-row", saved && "is-active")}
+                      type="button"
+                      onClick={() => void handleToggleCollection(collection)}
+                      disabled={collectionSubmitting}
+                    >
+                      <span>{collection.name}</span>
+                      <small>{formatCount(collection.itemCount)}</small>
+                    </button>
+                    <button
+                      className="icon-button collection-open-button"
+                      type="button"
+                      aria-label={`Open ${collection.name}`}
+                      onClick={() => onOpenCollection(collection.id)}
+                    >
+                      <FolderOpen size={14} />
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+            {collections.length === 0 ? <p className="muted">No collections yet.</p> : null}
+            {collectionMessage ? (
+              <p className="auth-inline-message">{collectionMessage}</p>
+            ) : null}
+          </section>
+        ) : null}
+        {canManageSeriesForArtwork ? (
+          <section className="collection-control series-control">
+            <div className="panel-title">
+              <ListOrdered size={18} />
+              Series
+            </div>
+            <form className="collection-create-form" onSubmit={handleCreateSeriesSubmit}>
+              <input
+                value={seriesTitle}
+                minLength={2}
+                maxLength={80}
+                onChange={(event) => setSeriesTitle(event.target.value)}
+                placeholder="New series"
+                required
+              />
+              <button className="secondary-button" type="submit" disabled={seriesSubmitting}>
+                Add
+              </button>
+            </form>
+            <div className="collection-list">
+              {seriesList.map((series) => {
+                const saved = series.artworkIds.includes(artwork.id);
+                return (
+                  <span className="collection-row-group" key={series.id}>
+                    <button
+                      className={classNames("collection-row", saved && "is-active")}
+                      type="button"
+                      onClick={() => void handleToggleSeries(series)}
+                      disabled={seriesSubmitting}
+                    >
+                      <span>{series.title}</span>
+                      <small>{formatCount(series.itemCount)}</small>
+                    </button>
+                    <button
+                      className="icon-button collection-open-button"
+                      type="button"
+                      aria-label={`Open ${series.title}`}
+                      onClick={() => onOpenSeries(series.id)}
+                    >
+                      <ListOrdered size={14} />
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+            {seriesList.length === 0 ? <p className="muted">No series yet.</p> : null}
+            {seriesMessage ? (
+              <p className="auth-inline-message">{seriesMessage}</p>
+            ) : null}
+          </section>
+        ) : null}
+        {relatedArtworks.length > 0 ? (
+          <section className="related-artworks">
+            <div className="panel-title">
+              <Sparkles size={18} />
+              Related works
+            </div>
+            <div className="related-artwork-grid">
+              {relatedArtworks.map((relatedArtwork) => (
+                <button
+                  className="related-artwork-card"
+                  type="button"
+                  key={relatedArtwork.id}
+                  onClick={() => onOpenArtwork(relatedArtwork)}
+                >
+                  <ArtworkMedia
+                    src={relatedArtwork.thumbnailUrl}
+                    alt=""
+                    style={{ backgroundColor: relatedArtwork.dominantColor }}
+                  />
+                  <span>
+                    <strong>{relatedArtwork.title}</strong>
+                    <small>
+                      @{relatedArtwork.creator.handle} · {formatCount(relatedArtwork.likeCount)} likes
+                    </small>
+                  </span>
+                </button>
+              ))}
+            </div>
+          </section>
+        ) : null}
+        <div className="comment-list">
+          <div className="panel-title">
+            <MessageCircle size={18} />
+            Comments
+          </div>
+          {currentUser ? (
+            <form className="comment-form" onSubmit={handleCommentSubmit}>
+              {replyTarget ? (
+                <div className="reply-target">
+                  Replying to {replyTarget.author}
+                  <button
+                    className="text-button"
+                    type="button"
+                    onClick={() => setReplyTarget(null)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : null}
+              <textarea
+                value={commentBody}
+                maxLength={800}
+                rows={3}
+                onChange={(event) => setCommentBody(event.target.value)}
+                placeholder={replyTarget ? "Add a reply" : "Add a comment"}
+                required
+              />
+              <TurnstileWidget
+                siteKey={siteKey}
+                action="comment"
+                onToken={setCommentTurnstileToken}
+                compact
+              />
+              <button className="secondary-button" type="submit" disabled={commentSubmitting}>
+                <MessageCircle size={16} />
+                {commentSubmitting ? "Posting" : "Post"}
+              </button>
             </form>
           ) : null}
-          {currentUser ? (
-            <section className="collection-control">
-              <div className="panel-title">
-                <Grid3X3 size={18} />
-                Collections
-              </div>
-              <form className="collection-create-form" onSubmit={handleCreateCollectionSubmit}>
-                <input
-                  value={collectionName}
-                  minLength={2}
-                  maxLength={60}
-                  onChange={(event) => setCollectionName(event.target.value)}
-                  placeholder="New folder"
-                  required
-                />
-                <button className="secondary-button" type="submit" disabled={collectionSubmitting}>
-                  Add
-                </button>
-              </form>
-              <div className="collection-list">
-                {collections.map((collection) => {
-                  const saved = collection.artworkIds.includes(artwork.id);
-                  return (
-                    <span className="collection-row-group" key={collection.id}>
-                      <button
-                        className={classNames("collection-row", saved && "is-active")}
-                        type="button"
-                        onClick={() => void handleToggleCollection(collection)}
-                        disabled={collectionSubmitting}
-                      >
-                        <span>{collection.name}</span>
-                        <small>{formatCount(collection.itemCount)}</small>
-                      </button>
-                      <button
-                        className="icon-button collection-open-button"
-                        type="button"
-                        aria-label={`Open ${collection.name}`}
-                        onClick={() => onOpenCollection(collection.id)}
-                      >
-                        <FolderOpen size={14} />
-                      </button>
-                    </span>
-                  );
-                })}
-              </div>
-              {collections.length === 0 ? <p className="muted">No collections yet.</p> : null}
-              {collectionMessage ? (
-                <p className="auth-inline-message">{collectionMessage}</p>
-              ) : null}
-            </section>
+          {commentMessage ? <p className="auth-inline-message">{commentMessage}</p> : null}
+          {loading ? <p className="muted">Loading comments</p> : null}
+          {(commentGroups.get(null) ?? []).map((comment) => renderComment(comment))}
+          {!loading && (detail?.comments ?? []).length === 0 ? (
+            <p className="muted">No comments yet.</p>
           ) : null}
-          {canManageSeriesForArtwork ? (
-            <section className="collection-control series-control">
-              <div className="panel-title">
-                <ListOrdered size={18} />
-                Series
-              </div>
-              <form className="collection-create-form" onSubmit={handleCreateSeriesSubmit}>
-                <input
-                  value={seriesTitle}
-                  minLength={2}
-                  maxLength={80}
-                  onChange={(event) => setSeriesTitle(event.target.value)}
-                  placeholder="New series"
-                  required
-                />
-                <button className="secondary-button" type="submit" disabled={seriesSubmitting}>
-                  Add
-                </button>
-              </form>
-              <div className="collection-list">
-                {seriesList.map((series) => {
-                  const saved = series.artworkIds.includes(artwork.id);
-                  return (
-                    <span className="collection-row-group" key={series.id}>
-                      <button
-                        className={classNames("collection-row", saved && "is-active")}
-                        type="button"
-                        onClick={() => void handleToggleSeries(series)}
-                        disabled={seriesSubmitting}
-                      >
-                        <span>{series.title}</span>
-                        <small>{formatCount(series.itemCount)}</small>
-                      </button>
-                      <button
-                        className="icon-button collection-open-button"
-                        type="button"
-                        aria-label={`Open ${series.title}`}
-                        onClick={() => onOpenSeries(series.id)}
-                      >
-                        <ListOrdered size={14} />
-                      </button>
-                    </span>
-                  );
-                })}
-              </div>
-              {seriesList.length === 0 ? <p className="muted">No series yet.</p> : null}
-              {seriesMessage ? (
-                <p className="auth-inline-message">{seriesMessage}</p>
-              ) : null}
-            </section>
-          ) : null}
-          {relatedArtworks.length > 0 ? (
-            <section className="related-artworks">
-              <div className="panel-title">
-                <Sparkles size={18} />
-                Related works
-              </div>
-              <div className="related-artwork-grid">
-                {relatedArtworks.map((relatedArtwork) => (
-                  <button
-                    className="related-artwork-card"
-                    type="button"
-                    key={relatedArtwork.id}
-                    onClick={() => onOpenArtwork(relatedArtwork)}
-                  >
-                    <img
-                      src={relatedArtwork.thumbnailUrl}
-                      alt=""
-                      style={{ backgroundColor: relatedArtwork.dominantColor }}
-                      loading="lazy"
-                      decoding="async"
-                    />
-                    <span>
-                      <strong>{relatedArtwork.title}</strong>
-                      <small>
-                        @{relatedArtwork.creator.handle} · {formatCount(relatedArtwork.likeCount)} likes
-                      </small>
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </section>
-          ) : null}
-          <div className="comment-list">
-            <div className="panel-title">
-              <MessageCircle size={18} />
-              Comments
-            </div>
-            {currentUser ? (
-              <form className="comment-form" onSubmit={handleCommentSubmit}>
-                {replyTarget ? (
-                  <div className="reply-target">
-                    Replying to {replyTarget.author}
-                    <button
-                      className="text-button"
-                      type="button"
-                      onClick={() => setReplyTarget(null)}
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                ) : null}
-                <textarea
-                  value={commentBody}
-                  maxLength={800}
-                  rows={3}
-                  onChange={(event) => setCommentBody(event.target.value)}
-                  placeholder={replyTarget ? "Add a reply" : "Add a comment"}
-                  required
-                />
-                <TurnstileWidget
-                  siteKey={siteKey}
-                  action="comment"
-                  onToken={setCommentTurnstileToken}
-                  compact
-                />
-                <button className="secondary-button" type="submit" disabled={commentSubmitting}>
-                  <MessageCircle size={16} />
-                  {commentSubmitting ? "Posting" : "Post"}
-                </button>
-              </form>
-            ) : null}
-            {commentMessage ? <p className="auth-inline-message">{commentMessage}</p> : null}
-            {loading ? <p className="muted">Loading comments</p> : null}
-            {(commentGroups.get(null) ?? []).map((comment) => renderComment(comment))}
-            {!loading && (detail?.comments ?? []).length === 0 ? (
-              <p className="muted">No comments yet.</p>
-            ) : null}
-          </div>
-        </aside>
+        </div>
+      </aside>
     </section>
   );
 
@@ -19771,7 +20760,14 @@ function ArtworkDialog({
   }
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true">
+    <div
+      className="modal-backdrop"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) {
+          onClose();
+        }
+      }}
+    >
       {content}
     </div>
   );
@@ -19792,7 +20788,7 @@ type UploadDrawerProps = {
   onSubmit: (event: FormEvent<HTMLFormElement>, files: File[]) => boolean | Promise<boolean>;
 };
 
-type TagChipEditorProps = {
+export type TagChipEditorProps = {
   active: boolean;
   label: string;
   tags: string[];
@@ -19802,7 +20798,7 @@ type TagChipEditorProps = {
   onTagsChange: (tags: string[]) => void;
 };
 
-function TagChipEditor({
+export function TagChipEditor({
   active,
   label,
   tags,
@@ -19814,6 +20810,13 @@ function TagChipEditor({
   const [tagDraft, setTagDraft] = useState("");
   const [tagSuggestions, setTagSuggestions] = useState<Array<{ name: string; count: number }>>([]);
   const [tagSuggestionsLoading, setTagSuggestionsLoading] = useState(false);
+
+  useEffect(() => {
+    if (!active) {
+      setTagDraft("");
+      setTagSuggestions([]);
+    }
+  }, [active]);
 
   useEffect(() => {
     const draft = tagDraft.trim().replace(/^#/, "");
@@ -19829,7 +20832,7 @@ function TagChipEditor({
         suggestionContext === "novels"
           ? "/api/novels/search/suggestions"
           : "/api/search/suggestions";
-      fetch(`${endpoint}?q=${encodeURIComponent(draft)}&limit=8`, {
+      apiFetch(`${endpoint}?q=${encodeURIComponent(draft)}&limit=8`, {
         credentials: "include",
         signal: controller.signal
       })
@@ -20148,7 +21151,7 @@ function ReadingListPage({
         cancelled = true;
       };
     }
-    fetch(`/api/reading-lists/${encodeURIComponent(readingListId)}`, { credentials: "include" })
+    apiFetch(`/api/reading-lists/${encodeURIComponent(readingListId)}`, { credentials: "include" })
       .then(async (response) => {
         const payload = await readJsonResponse<ReadingListDetailResponse | { message?: string }>(
           response,
@@ -20243,7 +21246,7 @@ function ReadingListPage({
     setReordering(true);
     setMessage("");
     try {
-      const response = await fetch(`/api/reading-lists/${readingListId}/novels/order`, {
+      const response = await apiFetch(`/api/reading-lists/${readingListId}/novels/order`, {
         method: "PUT",
         credentials: "include",
         headers: {
@@ -20633,7 +21636,7 @@ function NovelSeriesPage({
         cancelled = true;
       };
     }
-    fetch(`/api/novel-series/${encodeURIComponent(seriesId)}`, { credentials: "include" })
+    apiFetch(`/api/novel-series/${encodeURIComponent(seriesId)}`, { credentials: "include" })
       .then(async (response) => {
         const payload = await readJsonResponse<NovelSeriesDetailResponse | { message?: string }>(
           response,
@@ -20727,7 +21730,7 @@ function NovelSeriesPage({
     setReordering(true);
     setMessage("");
     try {
-      const response = await fetch(`/api/novel-series/${seriesId}/novels/order`, {
+      const response = await apiFetch(`/api/novel-series/${seriesId}/novels/order`, {
         method: "PUT",
         credentials: "include",
         headers: {
@@ -20934,27 +21937,11 @@ function NovelFormDrawer({
   onSubmit,
   onImport
 }: NovelFormDrawerProps) {
-  const [input, setInput] = useState<NovelEditInput>({
-    title: "",
-    content: "",
-    description: "",
-    tags: "original",
-    matureRating: "general",
-    visibility: "public",
-    isDraft: false,
-    coverColor: "#fa9ebc",
-    contentFormat: "markdown",
-    seriesId: null,
-    chapterNumber: null
-  });
+  const dialogRef = useRef<HTMLElement | null>(null);
+  const baselineInput = useMemo(() => novelInputFrom(novel), [novel]);
+  const [input, setInput] = useState<NovelEditInput>(emptyNovelInput);
   const [turnstileToken, setTurnstileToken] = useState("");
-  const [importInput, setImportInput] = useState<NovelImportInput>({
-    title: "",
-    tags: "imported",
-    matureRating: "general",
-    visibility: "private",
-    coverColor: "#fa9ebc"
-  });
+  const [importInput, setImportInput] = useState<NovelImportInput>(emptyNovelImportInput);
   const [importFile, setImportFile] = useState<File | null>(null);
   const [importTurnstileToken, setImportTurnstileToken] = useState("");
   const [importMessage, setImportMessage] = useState("");
@@ -20963,57 +21950,40 @@ function NovelFormDrawer({
   const matureBlocked = matureAccess ? !matureAccess.allowed : true;
   const wordCount = input.content.trim().split(/\s+/).filter(Boolean).length;
   const previewHtml = useMemo(
-    () => (input.contentFormat === "markdown" ? renderNovelMarkdown(input.content) : ""),
+    () => (input.contentFormat === "markdown" ? renderLegacyNovelMarkdown(input.content) : ""),
     [input.content, input.contentFormat]
   );
+  const hasUnsavedChanges =
+    JSON.stringify(input) !== JSON.stringify(baselineInput) ||
+    importFile !== null ||
+    JSON.stringify(importInput) !== JSON.stringify(emptyNovelImportInput());
+  const requestClose = useCallback(() => {
+    if (submitting) {
+      return false;
+    }
+    if (hasUnsavedChanges && !window.confirm("Discard your unsaved novel changes?")) {
+      return false;
+    }
+    onClose();
+    return true;
+  }, [hasUnsavedChanges, onClose, submitting]);
+
+  useDialogLifecycle(open, dialogRef, requestClose, submitting);
+  useBeforeUnloadWarning(open && hasUnsavedChanges);
 
   useEffect(() => {
     if (!open) {
       return;
     }
-    setInput(
-      novel
-        ? {
-            title: novel.title,
-            content: novel.body,
-            description: novel.description,
-            tags: novel.tags.join(", "),
-            matureRating: novel.matureRating,
-            visibility: novel.visibility,
-            isDraft: novel.isDraft,
-            coverColor: novel.coverColor,
-            contentFormat: novel.contentFormat,
-            seriesId: novel.seriesId,
-            chapterNumber: novel.chapterNumber
-          }
-        : {
-            title: "",
-            content: "",
-            description: "",
-            tags: "original",
-            matureRating: "general",
-            visibility: "public",
-            isDraft: false,
-            coverColor: "#fa9ebc",
-            contentFormat: "markdown",
-            seriesId: null,
-            chapterNumber: null
-          }
-    );
+    setInput(baselineInput);
     setTurnstileToken("");
-    setImportInput({
-      title: "",
-      tags: "imported",
-      matureRating: "general",
-      visibility: "private",
-      coverColor: "#fa9ebc"
-    });
+    setImportInput(emptyNovelImportInput());
     setImportFile(null);
     setImportTurnstileToken("");
     setImportMessage("");
     setLocalMessage("");
     setPreviewOpen(false);
-  }, [novel, open]);
+  }, [baselineInput, open]);
 
   const updateInput = <Key extends keyof NovelEditInput>(
     key: Key,
@@ -21075,14 +22045,36 @@ function NovelFormDrawer({
   };
 
   return (
-    <div className={classNames("drawer-backdrop", open && "is-open")}>
-      <aside className="upload-drawer novel-form-drawer" aria-hidden={!open}>
+    <div
+      className={classNames("drawer-backdrop", open && "is-open")}
+      aria-hidden={!open}
+      inert={!open}
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !submitting) {
+          requestClose();
+        }
+      }}
+    >
+      <aside
+        ref={dialogRef}
+        className="upload-drawer novel-form-drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-label={mode === "edit" ? "Edit novel" : "Create novel"}
+        tabIndex={-1}
+      >
         <div className="drawer-header">
           <div>
             <p className="eyebrow">Novel studio</p>
             <h2>{mode === "edit" ? "Edit work" : "New novel"}</h2>
           </div>
-          <button className="close-button" type="button" onClick={onClose} aria-label="Close">
+          <button
+            className="close-button"
+            type="button"
+            onClick={requestClose}
+            aria-label="Close"
+            disabled={submitting}
+          >
             <X size={20} />
           </button>
         </div>
@@ -21176,7 +22168,11 @@ function NovelFormDrawer({
               <Download size={16} />
               {submitting ? "Importing" : "Import as draft"}
             </button>
-            {importMessage ? <p className="upload-message">{importMessage}</p> : null}
+            {importMessage ? (
+              <p className="upload-message" role="status" aria-live="polite">
+                {importMessage}
+              </p>
+            ) : null}
           </form>
         ) : null}
         <form className="upload-form novel-form" onSubmit={handleSubmit}>
@@ -21187,6 +22183,7 @@ function NovelFormDrawer({
               minLength={2}
               maxLength={160}
               required
+              data-dialog-initial-focus
               onChange={(event) => updateInput("title", event.target.value)}
             />
           </label>
@@ -21338,7 +22335,15 @@ function NovelFormDrawer({
             <div className="inline-alert">
               <EyeOff size={16} />
               <span>{matureAccessLabel(matureAccess)}</span>
-              <button className="text-button" type="button" onClick={onOpenPrivacySecurity}>
+              <button
+                className="text-button"
+                type="button"
+                onClick={() => {
+                  if (requestClose()) {
+                    onOpenPrivacySecurity();
+                  }
+                }}
+              >
                 Settings
               </button>
             </div>
@@ -21346,13 +22351,17 @@ function NovelFormDrawer({
           {mode === "create" ? (
             <TurnstileWidget siteKey={siteKey} action="upload" onToken={setTurnstileToken} compact />
           ) : null}
-          <button className="primary-button" type="submit" disabled={submitting}>
-            <NotebookText size={18} />
-            {submitting ? "Saving" : input.isDraft ? "Save draft" : "Publish"}
-          </button>
-          {localMessage || message ? (
-            <p className="upload-message">{localMessage || message}</p>
-          ) : null}
+          <div className="drawer-action-bar">
+            <button className="primary-button" type="submit" disabled={submitting}>
+              <NotebookText size={18} />
+              {submitting ? "Saving" : input.isDraft ? "Save draft" : "Publish"}
+            </button>
+            {localMessage || message ? (
+              <p className="upload-message" role="status" aria-live="polite">
+                {localMessage || message}
+              </p>
+            ) : null}
+          </div>
         </form>
       </aside>
     </div>
@@ -21373,10 +22382,13 @@ function UploadDrawer({
   storageUnlocking,
   onSubmit
 }: UploadDrawerProps) {
+  const dialogRef = useRef<HTMLElement | null>(null);
+  const formRef = useRef<HTMLFormElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [turnstileToken, setTurnstileToken] = useState("");
   const [tags, setTags] = useState(["original", "study"]);
+  const [formDirty, setFormDirty] = useState(false);
   const matureBlocked = matureAccess ? !matureAccess.allowed : true;
   const [localMessage, setLocalMessage] = useState("");
   const storage = currentUser?.storage ?? null;
@@ -21418,6 +22430,31 @@ function UploadDrawer({
       setLocalMessage("");
     }
   };
+  const hasUnsavedChanges =
+    formDirty || selectedFiles.length > 0 || tags.join(",") !== "original,study";
+  const resetDraft = () => {
+    formRef.current?.reset();
+    setFormDirty(false);
+    setTags(["original", "study"]);
+    updateSelectedFiles([]);
+    setTurnstileToken("");
+    setLocalMessage("");
+    window.turnstile?.reset();
+  };
+  const requestClose = () => {
+    if (uploading) {
+      return false;
+    }
+    if (hasUnsavedChanges && !window.confirm("Discard your unsaved artwork changes?")) {
+      return false;
+    }
+    resetDraft();
+    onClose();
+    return true;
+  };
+
+  useDialogLifecycle(open, dialogRef, requestClose, uploading);
+  useBeforeUnloadWarning(open && hasUnsavedChanges);
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -21443,8 +22480,7 @@ function UploadDrawer({
     setTurnstileToken("");
     window.turnstile?.reset();
     if (published) {
-      setTags(["original", "study"]);
-      updateSelectedFiles([]);
+      resetDraft();
     }
   };
 
@@ -21461,14 +22497,36 @@ function UploadDrawer({
   };
 
   return (
-    <div className={classNames("drawer-backdrop", open && "is-open")}>
-      <aside className="upload-drawer" aria-hidden={!open}>
+    <div
+      className={classNames("drawer-backdrop", open && "is-open")}
+      aria-hidden={!open}
+      inert={!open}
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !uploading) {
+          requestClose();
+        }
+      }}
+    >
+      <aside
+        ref={dialogRef}
+        className="upload-drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Upload artwork"
+        tabIndex={-1}
+      >
         <div className="drawer-header">
           <div>
             <p className="eyebrow">Artwork upload</p>
             <h2>New artwork</h2>
           </div>
-          <button className="close-button" type="button" onClick={onClose} aria-label="Close">
+          <button
+            className="close-button"
+            type="button"
+            onClick={requestClose}
+            aria-label="Close"
+            disabled={uploading}
+          >
             <X size={20} />
           </button>
         </div>
@@ -21489,10 +22547,16 @@ function UploadDrawer({
             <strong>{storage ? formatCount(storage.siteCredits) : "0"}</strong>
           </span>
         </div>
-        <form onSubmit={handleSubmit} className="upload-form">
+        <form
+          ref={formRef}
+          onSubmit={handleSubmit}
+          onInput={() => setFormDirty(true)}
+          onChange={() => setFormDirty(true)}
+          className="upload-form"
+        >
           <label>
             Title
-            <input name="title" minLength={2} maxLength={120} required />
+            <input name="title" minLength={2} maxLength={120} required data-dialog-initial-focus />
           </label>
           <label>
             Caption
@@ -21527,7 +22591,15 @@ function UploadDrawer({
             <div className="inline-alert">
               <EyeOff size={16} />
               <span>{matureAccessLabel(matureAccess)}</span>
-              <button className="text-button" type="button" onClick={onOpenPrivacySecurity}>
+              <button
+                className="text-button"
+                type="button"
+                onClick={() => {
+                  if (requestClose()) {
+                    onOpenPrivacySecurity();
+                  }
+                }}
+              >
                 Settings
               </button>
             </div>
@@ -21609,21 +22681,25 @@ function UploadDrawer({
           />
           <input name="turnstileToken" type="hidden" value={turnstileToken} />
           <TurnstileWidget siteKey={siteKey} action="upload" onToken={setTurnstileToken} compact />
-          {uploading || progress > 0 ? (
-            <div className="upload-progress" aria-label="Upload progress">
-              <span style={{ width: `${Math.max(0, Math.min(progress, 100))}%` }} />
-              <strong>{uploading ? `${Math.max(1, Math.min(progress || 1, 99))}%` : "Complete"}</strong>
-            </div>
-          ) : null}
-          {!uploading ? (
-            <button className="primary-button" type="submit">
-              <ImageUp size={18} />
-              Publish
-            </button>
-          ) : null}
-          {localMessage || message ? (
-            <p className="upload-message">{localMessage || message}</p>
-          ) : null}
+          <div className="drawer-action-bar">
+            {uploading || progress > 0 ? (
+              <div className="upload-progress" aria-label="Upload progress">
+                <span style={{ width: `${Math.max(0, Math.min(progress, 100))}%` }} />
+                <strong>{uploading ? `${Math.max(1, Math.min(progress || 1, 99))}%` : "Complete"}</strong>
+              </div>
+            ) : null}
+            {!uploading ? (
+              <button className="primary-button" type="submit">
+                <ImageUp size={18} />
+                Publish
+              </button>
+            ) : null}
+            {localMessage || message ? (
+              <p className="upload-message" role="status" aria-live="polite">
+                {localMessage || message}
+              </p>
+            ) : null}
+          </div>
         </form>
       </aside>
     </div>

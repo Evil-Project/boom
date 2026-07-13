@@ -5,10 +5,11 @@ interface Env {
   EMAIL?: SendEmail;
   PUBLIC_APP_NAME: string;
   PUBLIC_APP_URL: string;
-  PUBLIC_ARTWORK_MEDIA_URL?: string;
   PUBLIC_TURNSTILE_SITE_KEY: string;
   AUTH_EMAIL_FROM: string;
   TURNSTILE_SECRET_KEY?: string;
+  MFA_ENCRYPTION_KEY?: string;
+  MFA_ENCRYPTION_KEY_PREVIOUS?: string;
   ADMIN_BOOTSTRAP_PASSWORD?: string;
   DISCORD_CLIENT_ID?: string;
   DISCORD_CLIENT_SECRET?: string;

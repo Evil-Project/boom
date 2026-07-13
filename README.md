@@ -29,7 +29,7 @@ The platform is built for performance and reliability as a Cloudflare-native dep
 - **D1-backed activity feeds** surface followed-creator and global community events.
 - **D1-backed tag governance** supports canonical aliases, implied tags, and indexed tag counts.
 - **D1 FTS search** indexes artwork titles, captions, tags, and creator names.
-- **Cloudflare R2** for uploaded original artwork files.
+- **Cloudflare R2** for private storage of uploaded original artwork files.
 - **Cloudflare Turnstile** for register, login, verification-email resend, uploads, comments, and reports.
 - **Cloudflare Email Routing Workers** for account verification, password reset, email-change confirmation, and security notice email.
 
@@ -37,7 +37,9 @@ The platform is built for performance and reliability as a Cloudflare-native dep
 
 New users start with a 10-image account storage limit. Uploading a page to an artwork uses one image slot; deleting an artwork or image page frees the slot again. The first login each UTC day awards a random site-credit bonus, 10 site credits unlock 1 extra upload image slot, and each first-time like received from another user on an artwork immediately awards the creator 100 site credits. Credits increase the account's total image-slot limit and are not removed when a like is later toggled off.
 
-Uploaded originals are stored in R2, while D1 keeps artwork metadata, detected dimensions, page order, tags, visibility, mature rating, review status, site-credit state, and interaction counts. Artwork originals are returned with the configured artwork media base URL, defaulting to `https://art.evilneur.org/`, while legacy `/media/artworks/...` links remain supported. Feed thumbnails are served through the thumbnail media route so public gallery views can use resized assets while artwork detail pages can load the original files from the artwork media domain.
+Uploaded originals are stored in a private R2 bucket, while D1 keeps artwork metadata, detected dimensions, page order, tags, visibility, mature rating, review status, site-credit state, and interaction counts. Managed artwork URLs are always served through the same-origin `/media/...`, `/media-thumbnail/...`, or `/media-preview/...` Worker routes so visibility, account, block, mature-content, and regional access rules can be enforced before an R2 object is returned.
+
+Do not enable an `r2.dev` public URL or attach a public custom domain to the artwork bucket. If one is already enabled, disable it and remove the custom domain. Rewriting application URLs to `/media/...` cannot revoke direct access through a public R2 endpoint; anyone who knows an object key could bypass the Worker checks.
 
 Bind D1 and R2 to begin publishing artwork; the gallery starts empty until creators sign in and upload their own work.
 
@@ -73,6 +75,7 @@ Start the Worker with Cloudflare's local Turnstile test secret and an admin boot
 ```bash
 npx wrangler dev --port 8787 \
   --var TURNSTILE_SECRET_KEY:1x0000000000000000000000000000000AA \
+  --var MFA_ENCRYPTION_KEY:LocalMfaEncryptionKeyForTestingOnly123456 \
   --var ADMIN_BOOTSTRAP_PASSWORD:LocalAdminTest123! \
   --var MATURE_RESTRICTED_REGIONS:KP,IR
 ```
@@ -102,7 +105,7 @@ Browser checks:
 - For a multi-image artwork, open `Edit`, move image pages, save the order, and confirm page 1 becomes the feed thumbnail cover.
 - For a multi-image artwork, remove one page in `Edit` and confirm the artwork stays published with the remaining first page as the feed thumbnail cover.
 - Upload an `Unlisted` artwork and confirm it opens by direct URL but does not appear in latest/search/rankings; upload a `Private` artwork and confirm only the owner or a staff account can open it.
-- Inspect a feed card image and confirm it uses `/media-thumbnail/artworks/...`; the detail modal should load the original `https://art.evilneur.org/artworks/...` file when the default artwork media base is active.
+- Inspect a feed card image and confirm it uses `/media-thumbnail/artworks/...`; the detail modal should load the original through `/media/artworks/...` on the application origin.
 - Confirm the right-rail activity panel shows global activity when signed out and followed-creator activity after following an artist.
 - Click an artwork card bookmark icon, open `Bookmarks`, and confirm the saved work appears.
 - Open an artwork detail modal and use the `Bookmark` button to toggle the saved state and count.
@@ -131,7 +134,7 @@ API smoke checks:
 
 ```bash
 curl http://localhost:8787/api/health
-curl http://localhost:8787/api/auth/session
+curl http://localhost:8787/api/auth/bootstrap
 curl http://localhost:8787/api/gallery
 curl "http://localhost:8787/api/gallery?sort=bookmarks"
 ```
@@ -152,10 +155,11 @@ Create an R2 bucket:
 npx wrangler r2 bucket create nehub-artworks
 ```
 
+Keep this bucket private. Do not enable public development access or connect an R2 custom domain; managed media must remain reachable only through the Worker's access-controlled media routes.
+
 Create a Turnstile widget and set its public site key in `wrangler.jsonc`:
 
 ```jsonc
-"PUBLIC_ARTWORK_MEDIA_URL": "https://art.example.com/",
 "PUBLIC_TURNSTILE_SITE_KEY": "your-turnstile-site-key"
 ```
 
@@ -163,12 +167,16 @@ Keep the Turnstile secret server-side:
 
 ```bash
 npx wrangler secret put TURNSTILE_SECRET_KEY
+npx wrangler secret put MFA_ENCRYPTION_KEY
 ```
+
+Use a separately generated value of at least 32 characters for `MFA_ENCRYPTION_KEY`; it encrypts authenticator seeds stored in D1.
 
 For local development, put the same secret in `.dev.vars`:
 
 ```bash
 TURNSTILE_SECRET_KEY=your-turnstile-secret-key
+MFA_ENCRYPTION_KEY=your-32-character-or-longer-encryption-key
 ```
 
 To exercise the local flow with Cloudflare's always-pass Turnstile testing secret, pass the matching testing site key and secret to Wrangler:
@@ -177,6 +185,7 @@ To exercise the local flow with Cloudflare's always-pass Turnstile testing secre
 npx wrangler dev --port 8787 \
   --var PUBLIC_TURNSTILE_SITE_KEY:1x00000000000000000000AA \
   --var TURNSTILE_SECRET_KEY:1x0000000000000000000000000000000AA \
+  --var MFA_ENCRYPTION_KEY:LocalMfaEncryptionKeyForTestingOnly123456 \
   --var ADMIN_BOOTSTRAP_PASSWORD:use-a-strong-local-password
 ```
 
@@ -203,7 +212,9 @@ Set `MATURE_RESTRICTED_REGIONS` to a comma-separated list of ISO 3166-1 alpha-2 
 
 The Worker reads Cloudflare's request country metadata and the `CF-IPCountry` header. Mature gallery results, profile results, artwork detail responses, likes, bookmarks, uploads, and direct Worker-served `/media/artworks/*` streams are denied when the country is restricted.
 
-Uploaded artwork originals are byte-sniffed as JPEG, PNG, WebP, or GIF before storage, and detected image dimensions are written to D1/R2 metadata. Originals are stored in R2 under `artworks/...` and are exposed through the configured artwork media base URL, defaulting to `https://art.evilneur.org/`. Feed thumbnails are served through `/media-thumbnail/artworks/...`, which applies Cloudflare Image Resizing in production and falls back to the original object during local development. Worker-served public, general-audience media is cached immutably; private profiles, members-only profiles, mature content, and signed-in media requests use `private, no-store` responses. Bare `/media/artworks/:artworkId` links resolve to the current cover image, and `/media/artworks/:artworkId/:imageId` resolves to a specific artwork image without requiring the file extension.
+Uploaded artwork originals are byte-sniffed as JPEG, PNG, WebP, or GIF before storage, and detected image dimensions are written to D1/R2 metadata. Originals are stored in the private R2 bucket under `artworks/...` and served through `/media/artworks/...` on the application origin. Feed thumbnails are served through `/media-thumbnail/artworks/...`, which applies Cloudflare Image Resizing in production and falls back to the original object during local development. Public, general-audience media may be stored by the browser but must revalidate through the Worker's current access checks; private profiles, members-only profiles, mature content, and signed-in media requests use `private, no-store` responses. Bare `/media/artworks/:artworkId` links resolve to the current cover image, and `/media/artworks/:artworkId/:imageId` resolves to a specific artwork image without requiring the file extension.
+
+R2 deletions are durable and eventually consistent with D1: failed or deferred removals are recorded as cleanup jobs, and the hourly Worker cron retries them with capped backoff after confirming that no current artwork or profile still references the object. Keep the `triggers.crons` entry in `wrangler.jsonc` enabled so abandoned upload objects and replaced media are eventually removed.
 
 Account storage limits are enforced from D1. Existing legacy bonus slots are preserved, while future capacity comes from site credits: daily login rewards add random credits, 10 credits unlock 1 image slot, and first-time likes from other users award the creator 100 credits.
 
@@ -234,6 +245,8 @@ Add these repository secrets before using the workflow:
 
 - `CLOUDFLARE_API_TOKEN`: Cloudflare API token with permission to create/read D1 databases, create/read R2 buckets, deploy Workers, upload Workers static assets, and upload Worker secrets.
 - `TURNSTILE_SECRET_KEY`: production Turnstile secret key.
+- `MFA_ENCRYPTION_KEY`: a random secret of at least 32 characters used to envelope-encrypt authenticator seeds in D1. Generate one with `openssl rand -base64 32` and do not reuse another application secret.
+- `MFA_ENCRYPTION_KEY_PREVIOUS`: optional previous authenticator encryption key during rotation. Set the new key as `MFA_ENCRYPTION_KEY`, retain the old key here until the hourly rotation job has rewritten existing credentials, then remove it.
 - `ADMIN_BOOTSTRAP_PASSWORD`: first-run password for the default admin account. Use a strong unique value, then remove or rotate it after the first successful admin login.
 - `DISCORD_CLIENT_SECRET`: Discord OAuth2 client secret when Discord sign-in is enabled.
 - `DISCORD_CLIENT_ID`: optional secret fallback for the Discord OAuth2 client ID when you prefer to keep all Discord settings in repository secrets.
@@ -246,7 +259,6 @@ Optional repository variable:
 Add these production repository variables before using the workflow:
 
 - `PUBLIC_APP_URL`: production HTTPS origin, for example `https://app.your-domain.com`.
-- `PUBLIC_ARTWORK_MEDIA_URL`: public artwork media origin, for example `https://art.your-domain.com/`.
 - `PUBLIC_TURNSTILE_SITE_KEY`: production Turnstile site key.
 - `AUTH_EMAIL_FROM`: allowed Cloudflare Email Routing sender.
 - `DISCORD_CLIENT_ID`: Discord OAuth2 client ID when Discord sign-in is enabled. This can also be set as a repository secret.
@@ -261,19 +273,20 @@ Optional repository variables override resource names and production settings:
 - `DISCORD_REDIRECT_URI`: explicit Discord redirect URL when it differs from `${PUBLIC_APP_URL}/discord-verification`. This can also be set as a repository secret.
 - `MATURE_RESTRICTED_REGIONS`: comma-separated ISO 3166-1 alpha-2 country codes.
 
-The workflow installs dependencies with `npm ci`, runs `npm run check`, builds with `npm run build`, runs `scripts/provision-cloudflare.mjs`, applies pending remote D1 migrations, and deploys with `npx wrangler deploy`. The build automatically rewrites static `dist/client` metadata, `robots.txt`, and `sitemap.xml` from `PUBLIC_APP_NAME`, `PUBLIC_APP_URL`, `PUBLIC_ARTWORK_MEDIA_URL`, and `PUBLIC_TURNSTILE_SITE_KEY`; production deploys read those values from GitHub repository variables, not the examples in `wrangler.jsonc`, and fail early if required values are missing or still use local/test placeholders.
+The workflow installs dependencies with `npm ci`, runs `npm run check`, builds with `npm run build`, runs `scripts/provision-cloudflare.mjs`, applies pending remote D1 migrations, and deploys with `npx wrangler deploy`. The build automatically rewrites static `dist/client` metadata, `robots.txt`, and `sitemap.xml` from `PUBLIC_APP_NAME`, `PUBLIC_APP_URL`, and `PUBLIC_TURNSTILE_SITE_KEY`; production deploys read those values from GitHub repository variables, not the examples in `wrangler.jsonc`, and fail early if required values are missing or still use local/test placeholders.
 
 Provisioning is idempotent and automatic on the first run. The script infers the Cloudflare account ID when possible, reuses an existing D1 database or R2 bucket by name, creates missing ones, writes a temporary CI Wrangler config with the discovered D1 database ID, and deploys the Worker vars from that generated config.
 
-Cloudflare Email Routing and the Turnstile widget still need to exist in the Cloudflare account. The workflow publishes their configured production values, uploads `ADMIN_BOOTSTRAP_PASSWORD` from the GitHub secret when set, but it does not create Email Routing or generate Turnstile keys.
+Cloudflare Email Routing and the Turnstile widget still need to exist in the Cloudflare account. The workflow publishes their configured production values and uploads the configured Worker secrets, but it does not create Email Routing or generate Turnstile or MFA encryption keys.
 
 ## API Surface
 
 - `GET /api/health` reports Worker, D1, and R2 binding status.
+- `GET /api/auth/bootstrap` returns public auth configuration and the current cookie-backed session in one non-cacheable response, reducing initial client request fan-out.
 - `GET /api/auth/config` returns the public Turnstile site key and whether Discord sign-in is enabled.
-- `GET /api/auth/session` returns the current signed-in user from the HttpOnly session cookie, including storage usage and site-credit state.
+- `GET /api/auth/session` remains available for session refreshes and compatibility, including storage usage and site-credit state.
 - Authenticated user payloads include account storage state: 10 base image slots, site credits, credit-unlocked slots, legacy bonus slots, total image limit, used images, remaining images, and the last login-credit date.
-- Cookie-authenticated POST routes require the `x-csrf-token` returned by auth/session responses.
+- Cookie-authenticated mutation routes require the `x-csrf-token` returned by auth bootstrap or session responses.
 - Rate-limited routes return HTTP `429` with `Retry-After` and a JSON message when a user or IP exceeds the configured action window.
 - `POST /api/auth/register` creates an account with the 10-image base storage limit, validates Turnstile, sends a verification email, and starts a session.
 - `POST /api/auth/login` validates Turnstile, starts a session, and awards a random login site-credit bonus at most once per UTC day.
@@ -362,7 +375,7 @@ Cloudflare Email Routing and the Turnstile widget still need to exist in the Clo
 - `POST /api/comments/:id/report` lets signed-in users report comments for moderation with Turnstile validation.
 - `PUT /api/comments/:id` edits a comment for its author or an administrator.
 - `POST /api/upload` accepts multipart artwork uploads with up to 8 byte-validated JPEG, PNG, WebP, or GIF images in the `files` field, enforces the user's account storage limit, stores detected dimensions, and supports `matureRating=general|restricted|adult`, `visibility=public|unlisted|private`, and Turnstile validation.
-- `GET /media/*` streams uploaded R2 objects.
+- `GET /media/*` streams uploaded R2 objects after applying the relevant profile, visibility, review, block, mature-content, and regional access checks.
 - `GET /media-thumbnail/*` streams Cloudflare-resized thumbnails with the same profile, mature-content, block, and region gates as originals.
 - `GET /media-preview/*` streams preview media with the same profile, mature-content, block, and region gates as originals.
 

@@ -10,6 +10,7 @@
     "not_found_handling": "single-page-application",
     "run_worker_first": [
       "/",
+      "/__scheduled",
       "/analytics",
       "/api/*",
       "/artworks/*",
@@ -42,6 +43,9 @@
   "observability": {
     "enabled": true
   },
+  "triggers": {
+    "crons": ["17 * * * *"]
+  },
   "upload_source_maps": true,
   "d1_databases": [
     {
@@ -64,7 +68,6 @@
   "vars": {
     "PUBLIC_APP_NAME": "NEHub",
     "PUBLIC_APP_URL": "https://nehub.example.com",
-    "PUBLIC_ARTWORK_MEDIA_URL": "https://art.example.com/",
     "PUBLIC_TURNSTILE_SITE_KEY": "replace-with-cloudflare-turnstile-site-key",
     "AUTH_EMAIL_FROM": "verify@example.com",
     "MATURE_RESTRICTED_REGIONS": ""

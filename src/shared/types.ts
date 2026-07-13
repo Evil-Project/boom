@@ -87,15 +87,28 @@ export type Artwork = {
   reviewStatus: ArtworkReviewStatus;
 };
 
-export type GalleryResponse = {
+type GalleryResponseBase = {
   artworks: Artwork[];
-  tags: { name: string; count: number }[];
-  creators: Creator[];
   nextCursor: string | null;
-  totalCount: number;
   source: "d1" | "empty";
   matureAccess: MatureAccess;
 };
+
+export type GalleryResponse = GalleryResponseBase &
+  (
+    | {
+        metadataIncluded: true;
+        tags: { name: string; count: number }[];
+        creators: Creator[];
+        totalCount: number;
+      }
+    | {
+        metadataIncluded: false;
+        tags?: never;
+        creators?: never;
+        totalCount?: never;
+      }
+  );
 
 export type ArtworkResponse = {
   artwork: Artwork;
@@ -213,10 +226,18 @@ export type ReadingListDetailResponse = {
 
 export type ReadingListNovelResponse = {
   readingList: ReadingList;
-  novel: Novel;
   added: boolean;
   message: string;
-};
+} & (
+  | {
+      novelAvailable: true;
+      novel: Novel;
+    }
+  | {
+      novelAvailable: false;
+      novelId: string;
+    }
+);
 
 export type DeleteReadingListResponse = {
   deleted: true;
@@ -294,6 +315,18 @@ export type NovelMutationResponse = {
   message: string;
 };
 
+export type NovelInteractionResponse =
+  | {
+      novelAvailable: true;
+      novel: Novel;
+      message: string;
+    }
+  | {
+      novelAvailable: false;
+      novelId: string;
+      message: string;
+    };
+
 export type DeleteNovelResponse = {
   deleted: true;
   novelId: string;
@@ -352,6 +385,7 @@ export type SearchSuggestionsResponse = {
 export type NovelSearchSuggestion = {
   id: string;
   title: string;
+  coverImageUrl: string | null;
   coverColor: string;
   creator: {
     username: string;
@@ -738,7 +772,7 @@ export type CreatorDiscoveryResponse = {
 
 export type CollectionItemResponse = {
   collection: UserCollection;
-  artwork: Artwork;
+  artwork: Artwork | null;
   added: boolean;
   message: string;
 };
@@ -862,6 +896,8 @@ export type AuthSessionResponse = {
   user: AuthUser | null;
   csrfToken: string | null;
 };
+
+export type AuthBootstrapResponse = AuthSessionResponse & AuthConfigResponse;
 
 export type AuthResponse = {
   user: AuthUser;
@@ -1202,7 +1238,7 @@ export type NovelProfileSection =
   | "publicReadingLists"
   | "publicSeries";
 
-export type NovelProfileResponse = {
+type NovelProfileResponseBase = {
   profile: PublicProfile;
   novels: Novel[];
   publicBookmarks: Novel[];
@@ -1210,7 +1246,10 @@ export type NovelProfileResponse = {
   publicReadingLists: ReadingList[];
   publicSeries: NovelSeries[];
   nextCursors: Record<NovelProfileSection, string | null>;
-  stats: {
+  matureAccess: MatureAccess;
+};
+
+type NovelProfileStats = {
     novels: number;
     publicBookmarks: number;
     privateBookmarks: number;
@@ -1220,9 +1259,19 @@ export type NovelProfileResponse = {
     totalLikes: number;
     totalReads: number;
     totalWords: number;
-  };
-  matureAccess: MatureAccess;
 };
+
+export type NovelProfileResponse = NovelProfileResponseBase &
+  (
+    | {
+        statsIncluded: true;
+        stats: NovelProfileStats;
+      }
+    | {
+        statsIncluded: false;
+        stats?: never;
+      }
+  );
 
 export type ProfileFollowListItem = {
   creator: Creator;

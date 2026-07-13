@@ -75,6 +75,13 @@ const assertProductionValue = (name, value) => {
   }
 };
 
+const assertEncryptionKey = (name, value) => {
+  assertProductionValue(name, value);
+  if (value.length < 32) {
+    throw new Error(`${name} must contain at least 32 characters`);
+  }
+};
+
 const assertCloudflareAccountId = (value) => {
   if (!/^[0-9a-f]{32}$/i.test(value)) {
     throw new Error(
@@ -199,10 +206,6 @@ const vars = {
     "PUBLIC_APP_URL",
     isProductionDeploy ? "" : config.vars?.PUBLIC_APP_URL
   ),
-  PUBLIC_ARTWORK_MEDIA_URL: getEnv(
-    "PUBLIC_ARTWORK_MEDIA_URL",
-    isProductionDeploy ? "" : config.vars?.PUBLIC_ARTWORK_MEDIA_URL
-  ),
   PUBLIC_TURNSTILE_SITE_KEY: getEnv(
     "PUBLIC_TURNSTILE_SITE_KEY",
     isProductionDeploy ? "" : config.vars?.PUBLIC_TURNSTILE_SITE_KEY
@@ -225,8 +228,12 @@ if (isProductionDeploy) {
   accountId = resolveCloudflareAccountId();
   writeGithubEnv({ CLOUDFLARE_ACCOUNT_ID: accountId });
   assertProductionValue("TURNSTILE_SECRET_KEY", requireEnv("TURNSTILE_SECRET_KEY"));
+  assertEncryptionKey("MFA_ENCRYPTION_KEY", requireEnv("MFA_ENCRYPTION_KEY"));
+  const previousMfaEncryptionKey = getEnv("MFA_ENCRYPTION_KEY_PREVIOUS");
+  if (previousMfaEncryptionKey) {
+    assertEncryptionKey("MFA_ENCRYPTION_KEY_PREVIOUS", previousMfaEncryptionKey);
+  }
   assertProductionValue("PUBLIC_APP_URL", vars.PUBLIC_APP_URL);
-  assertProductionValue("PUBLIC_ARTWORK_MEDIA_URL", vars.PUBLIC_ARTWORK_MEDIA_URL);
   assertProductionValue("PUBLIC_TURNSTILE_SITE_KEY", vars.PUBLIC_TURNSTILE_SITE_KEY);
   assertProductionValue("AUTH_EMAIL_FROM", vars.AUTH_EMAIL_FROM);
   const discordClientSecret = getEnv("DISCORD_CLIENT_SECRET");
@@ -243,13 +250,6 @@ if (isProductionDeploy) {
 
   if (!vars.PUBLIC_APP_URL.startsWith("https://")) {
     throw new Error("PUBLIC_APP_URL must use https:// for production deploys");
-  }
-  if (
-    vars.PUBLIC_ARTWORK_MEDIA_URL &&
-    !vars.PUBLIC_ARTWORK_MEDIA_URL.startsWith("https://") &&
-    !vars.PUBLIC_ARTWORK_MEDIA_URL.startsWith("/")
-  ) {
-    throw new Error("PUBLIC_ARTWORK_MEDIA_URL must use https:// or a root-relative path");
   }
 }
 
@@ -323,7 +323,13 @@ mkdirSync(dirname(ciConfigPath), { recursive: true });
 writeFileSync(ciConfigPath, `${JSON.stringify(ciConfig, null, 2)}\n`);
 
 const secrets = {};
-for (const key of ["TURNSTILE_SECRET_KEY", "ADMIN_BOOTSTRAP_PASSWORD", "DISCORD_CLIENT_SECRET"]) {
+for (const key of [
+  "TURNSTILE_SECRET_KEY",
+  "MFA_ENCRYPTION_KEY",
+  "MFA_ENCRYPTION_KEY_PREVIOUS",
+  "ADMIN_BOOTSTRAP_PASSWORD",
+  "DISCORD_CLIENT_SECRET"
+]) {
   const value = getEnv(key);
   if (value) {
     secrets[key] = value;

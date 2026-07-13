@@ -95,13 +95,11 @@ const config = readConfig();
 const vars = config.vars ?? {};
 const appName = getEnv("PUBLIC_APP_NAME", vars.PUBLIC_APP_NAME || "NEHub");
 const appUrl = normalizeOrigin(getEnv("PUBLIC_APP_URL", vars.PUBLIC_APP_URL || ""));
-const artworkMediaUrl = getEnv("PUBLIC_ARTWORK_MEDIA_URL", vars.PUBLIC_ARTWORK_MEDIA_URL || "");
 const turnstileSiteKey = getEnv("PUBLIC_TURNSTILE_SITE_KEY", vars.PUBLIC_TURNSTILE_SITE_KEY || "");
 const strict = process.env.CI_PRODUCTION_DEPLOY === "true" || process.env.STATIC_VARS_STRICT === "true";
 
 if (strict) {
   assertProductionValue("PUBLIC_APP_URL", appUrl);
-  assertProductionValue("PUBLIC_ARTWORK_MEDIA_URL", artworkMediaUrl);
   assertProductionValue("PUBLIC_TURNSTILE_SITE_KEY", turnstileSiteKey);
 }
 
@@ -117,8 +115,6 @@ let html = readFileSync(distIndexPath, "utf8");
 
 html = html
   .replaceAll("https://nehub.example.com", appUrl)
-  .replaceAll("https://art.example.com/", artworkMediaUrl)
-  .replaceAll("https://art.example.com", artworkMediaUrl.replace(/\/+$/, ""))
   .replaceAll("replace-with-cloudflare-turnstile-site-key", turnstileSiteKey);
 html = html.replace(/<title>.*?<\/title>/i, `<title>${escapeHtml(title)}</title>`);
 html = setMetaName(html, "description", description);

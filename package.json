@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "sideEffects": [
+    "**/*.css"
+  ],
   "scripts": {
     "build": "vite build && node scripts/sync-static-runtime-vars.mjs",
     "check": "tsc --noEmit",
@@ -15,8 +18,8 @@
     "db:migrate:remote": "wrangler d1 migrations apply nehub-db --remote"
   },
   "dependencies": {
-    "dompurify": "^3.4.10",
-    "hono": "^4.12.23",
+    "dompurify": "^3.4.12",
+    "hono": "^4.12.30",
     "lucide-react": "^1.17.0",
     "marked": "^18.0.5",
     "react": "^19.2.7",
@@ -24,14 +27,14 @@
     "zod": "^4.4.3"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^4.20260606.1",
+    "@cloudflare/workers-types": "^5.20260713.1",
     "@types/node": "^25.9.2",
     "@types/react": "^19.2.7",
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^6.0.2",
     "typescript": "^6.0.3",
     "vite": "^8.0.16",
-    "wrangler": "^4.98.0"
+    "wrangler": "^4.110.0"
   },
   "overrides": {
     "esbuild": "0.28.1"

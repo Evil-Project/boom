@@ -1,6 +1,14 @@
 import { Hono } from "hono";
 import { EmailMessage } from "cloudflare:email";
 import { z } from "zod";
+import { registerNovelRoutes } from "./novels";
+import {
+  d1IsoNowSql,
+  maxNovelImportBytes,
+  novelContentMaxLength,
+  novelSelect,
+  novelSummarySelect
+} from "./constants";
 import type { Context } from "hono";
 import type {
   ActivityItem,
@@ -9,6 +17,7 @@ import type {
   AccountDeactivationResponse,
   AccountExportResponse,
   AccountSession,
+  AuthBootstrapResponse,
   AuthConfigResponse,
   DeleteArtworkResponse,
   AuthLoginResponse,
@@ -168,9 +177,49 @@ import type {
 } from "../shared/types";
 type Bindings = Env;
 type AppContext = Context<{ Bindings: Bindings }>;
-type ArtworkMediaEnv = Pick<Env, "PUBLIC_ARTWORK_MEDIA_URL">;
 
 const app = new Hono<{ Bindings: Bindings }>();
+const fallbackAppName = "NEHub";
+const outboundFetchTimeoutMs = 10_000;
+
+const hasPlaceholderValue = (value: string) =>
+  value.includes("replace-with-") || value.includes("example.com") || value.includes("localhost");
+
+const isTurnstileTestKey = (value: string) => /^1x0+AA$/i.test(value);
+
+const normalizeOrigin = (value: string | undefined) => {
+  const trimmed = value?.trim().replace(/\/+$/, "") ?? "";
+  if (!trimmed || hasPlaceholderValue(trimmed)) {
+    return "";
+  }
+  try {
+    const url = new URL(trimmed);
+    return url.protocol === "https:" || url.protocol === "http:" ? url.origin : "";
+  } catch {
+    return "";
+  }
+};
+
+const requestOrigin = (context: AppContext) => new URL(context.req.url).origin;
+
+const publicAppName = (env: Partial<Pick<Env, "PUBLIC_APP_NAME">>) =>
+  env.PUBLIC_APP_NAME?.trim() || fallbackAppName;
+
+const publicAppOrigin = (context: AppContext) =>
+  normalizeOrigin(context.env.PUBLIC_APP_URL) || requestOrigin(context);
+
+const publicAppUrl = (env: Partial<Pick<Env, "PUBLIC_APP_URL">>) =>
+  normalizeOrigin(env.PUBLIC_APP_URL);
+
+const publicTurnstileSiteKey = (env: Partial<Pick<Env, "PUBLIC_TURNSTILE_SITE_KEY">>) => {
+  const value = env.PUBLIC_TURNSTILE_SITE_KEY?.trim() ?? "";
+  return value && !hasPlaceholderValue(value) ? value : "";
+};
+
+const validEmailSender = (env: Partial<Pick<Env, "AUTH_EMAIL_FROM">>) => {
+  const value = env.AUTH_EMAIL_FROM?.trim() ?? "";
+  return value && !hasPlaceholderValue(value) ? value : "";
+};
 
 const securityHeaders = {
   "content-security-policy": [
@@ -187,6 +236,7 @@ const securityHeaders = {
     "frame-src https://challenges.cloudflare.com"
   ].join("; "),
   "referrer-policy": "same-origin",
+  "strict-transport-security": "max-age=31536000; includeSubDomains",
   "x-content-type-options": "nosniff",
   "x-frame-options": "DENY",
   "permissions-policy": "camera=(), geolocation=(), microphone=(), payment=(), usb=()"
@@ -228,14 +278,19 @@ const verificationTokenDurationSeconds = 60 * 60 * 24;
 const passwordResetTokenDurationSeconds = 60 * 60;
 const emailChangeTokenDurationSeconds = 60 * 60 * 2;
 const mfaChallengeDurationSeconds = 60 * 10;
+const mfaChallengeMaxAttempts = 5;
 const securityApprovalTokenDurationSeconds = 60 * 15;
 const webauthnChallengeDurationSeconds = 60 * 5;
 const minuteSeconds = 60;
 const hourSeconds = 60 * minuteSeconds;
-const passwordIterations = 120_000;
+const sessionTouchIntervalSeconds = 10 * minuteSeconds;
+const passwordIterations = 600_000;
+const maximumAcceptedPasswordIterations = 2_000_000;
 const passwordKeyLengthBytes = 32;
 const maxUploadBytes = 10 * 1024 * 1024;
+const maxArtworkUploadTotalBytes = 32 * 1024 * 1024;
 const maxAvatarUploadBytes = 4 * 1024 * 1024;
+const multipartRequestOverheadBytes = 1024 * 1024;
 const maxUploadFiles = 8;
 const baseStorageImageLimit = 10;
 const creditsPerStorageSlot = 10;
@@ -247,11 +302,16 @@ const maxImagePixels = 50_000_000;
 const maxExplicitArtworkTags = 12;
 const maxExpandedArtworkTags = 24;
 const maxTagLength = 64;
+const mediaCleanupIntentDelaySeconds = 15 * minuteSeconds;
+const mediaCleanupBatchSize = 50;
+const mfaCredentialRotationBatchSize = 50;
+const expiredUploadReservationPruneBatchSize = 100;
+const scheduledPruneBatchSize = 1_000;
 const defaultAdminUserId = "usr_default_admin";
 const discordAuthProvider = "discord";
 const publicArtworkReviewSettingKey = "public_artwork_review_enabled";
 const defaultAdminBootstrapConsumedSettingKey = "default_admin_bootstrap_consumed_hash";
-const rateLimitDefaults = {
+export const rateLimitDefaults = {
   auth: { limit: 10, windowSeconds: 15 * minuteSeconds },
   resend: { limit: 3, windowSeconds: 15 * minuteSeconds },
   profile: { limit: 20, windowSeconds: hourSeconds },
@@ -261,7 +321,6 @@ const rateLimitDefaults = {
   uploads: { limit: 16, windowSeconds: hourSeconds },
   collections: { limit: 120, windowSeconds: hourSeconds },
   notifications: { limit: 180, windowSeconds: hourSeconds },
-  activity: { limit: 240, windowSeconds: hourSeconds },
   analytics: { limit: 240, windowSeconds: hourSeconds },
   admin: { limit: 240, windowSeconds: hourSeconds }
 } as const;
@@ -282,9 +341,13 @@ type PreparedUploadImage = UploadImageMetadata & {
   extension: string;
   position: number;
 };
-const publicMediaCacheControl = "public, max-age=31536000, immutable";
+type PendingArtworkImage = PreparedUploadImage & {
+  imageId: string;
+  objectKey: string;
+  objectUrl: string;
+};
+const publicMediaCacheControl = "private, no-cache, max-age=0, must-revalidate";
 const protectedMediaCacheControl = "private, no-store";
-const defaultArtworkMediaBaseUrl = "https://art.evilneur.org";
 const mediaVariantOptions = {
   thumbnail: {
     width: 640,
@@ -539,8 +602,6 @@ const artworkUpdateSchema = z.object({
   visibility: z.enum(["public", "unlisted", "private"]).default("public")
 });
 
-const novelContentMaxLength = 500_000;
-
 const novelBaseSchema = z.object({
   title: z.string().trim().min(2).max(160),
   content: z.string().min(1).max(novelContentMaxLength),
@@ -556,13 +617,13 @@ const novelBaseSchema = z.object({
   contentFormat: z.enum(["plain", "markdown"]).default("markdown")
 });
 
-const novelCreateSchema = novelBaseSchema.extend({
+export const novelCreateSchema = novelBaseSchema.extend({
   turnstileToken: z.string().min(1).max(4096)
 });
 
-const novelUpdateSchema = novelBaseSchema.partial();
+export const novelUpdateSchema = novelBaseSchema.partial();
 
-const novelImportFormSchema = z.object({
+export const novelImportFormSchema = z.object({
   title: z.string().trim().min(2).max(160).optional(),
   tags: z.string().trim().max(320).optional().default("imported"),
   matureRating: z.enum(["general", "restricted", "adult"]).default("general"),
@@ -571,7 +632,7 @@ const novelImportFormSchema = z.object({
   turnstileToken: z.string().min(1).max(4096)
 });
 
-const novelExportFormatSchema = z.enum(["markdown", "epub", "pdf"]);
+export const novelExportFormatSchema = z.enum(["markdown", "epub", "pdf"]);
 
 const artworkImageOrderSchema = z.object({
   imageIds: z.array(z.string().trim().min(1).max(80)).min(1).max(maxUploadFiles)
@@ -755,12 +816,12 @@ const bookmarkSchema = z.object({
   visibility: z.enum(["public", "private"]).optional()
 });
 
-const commentSchema = z.object({
+export const commentSchema = z.object({
   body: z.string().trim().min(1).max(800),
   parentId: z.string().trim().min(1).max(80).optional()
 });
 
-const protectedCommentSchema = commentSchema.extend({
+export const protectedCommentSchema = commentSchema.extend({
   turnstileToken: z.string().min(1).max(4096)
 });
 
@@ -769,7 +830,7 @@ const reportSchema = z.object({
   details: z.string().trim().max(800).optional().default("")
 });
 
-const protectedReportSchema = reportSchema.extend({
+export const protectedReportSchema = reportSchema.extend({
   turnstileToken: z.string().min(1).max(4096)
 });
 
@@ -781,7 +842,7 @@ const contentModerationSchema = z.object({
   action: z.enum(["hide", "restore"])
 });
 const artworkModerationSchema = contentModerationSchema;
-const novelModerationSchema = contentModerationSchema;
+export const novelModerationSchema = contentModerationSchema;
 
 const userRoleSchema = z.object({
   role: z.enum(["member", "moderator", "admin"])
@@ -832,17 +893,17 @@ const seriesItemSchema = z.object({
   position: z.number().int().min(0).max(9999).optional()
 });
 
-const novelSeriesSchema = z.object({
+export const novelSeriesSchema = z.object({
   title: z.string().trim().min(2).max(120),
   description: z.string().trim().max(1200).optional().default("")
 });
 
-const novelSeriesChapterSchema = z.object({
+export const novelSeriesChapterSchema = z.object({
   novelId: z.string().trim().min(1).max(80),
   chapterNumber: z.number().int().positive().max(9999).optional()
 });
 
-const novelSeriesOrderSchema = z.object({
+export const novelSeriesOrderSchema = z.object({
   novelIds: z.array(z.string().trim().min(1).max(80)).min(1).max(9999)
 });
 
@@ -1192,6 +1253,115 @@ const verifyTotpCode = async (secretBase32: string, code: string) => {
   return false;
 };
 
+const totpSecretEnvelopePrefix = "totp-aes-gcm-v1";
+
+const mfaEncryptionSecrets = (env: Bindings) =>
+  [env.MFA_ENCRYPTION_KEY?.trim(), env.MFA_ENCRYPTION_KEY_PREVIOUS?.trim()].filter(
+    (value): value is string => Boolean(value)
+  );
+
+const importMfaEncryptionKey = async (secret: string) => {
+  const keyBytes = await sha256Bytes(
+    textEncoder.encode(`nehub:totp-encryption:v1:${secret}`)
+  );
+  return crypto.subtle.importKey(
+    "raw",
+    toArrayBuffer(keyBytes),
+    { name: "AES-GCM" },
+    false,
+    ["encrypt", "decrypt"]
+  );
+};
+
+const mfaEncryptionKeyId = async (secret: string) =>
+  (await sha256(`nehub:totp-key-id:v1:${secret}`)).slice(0, 16);
+
+const totpSecretAdditionalData = (userId: string) =>
+  textEncoder.encode(`nehub:totp:${userId}:v1`);
+
+const encryptTotpSecret = async (env: Bindings, userId: string, secretBase32: string) => {
+  const secret = mfaEncryptionSecrets(env)[0];
+  if (!secret) {
+    throw new Error("MFA_ENCRYPTION_KEY is not configured");
+  }
+  const keyId = await mfaEncryptionKeyId(secret);
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const ciphertext = await crypto.subtle.encrypt(
+    {
+      name: "AES-GCM",
+      iv: toArrayBuffer(iv),
+      additionalData: toArrayBuffer(totpSecretAdditionalData(userId))
+    },
+    await importMfaEncryptionKey(secret),
+    toArrayBuffer(textEncoder.encode(secretBase32))
+  );
+  return `${totpSecretEnvelopePrefix}$${keyId}$${toBase64Url(iv)}$${toBase64Url(
+    new Uint8Array(ciphertext)
+  )}`;
+};
+
+const decryptTotpSecret = async (env: Bindings, userId: string, storedSecret: string) => {
+  const encryptionSecrets = mfaEncryptionSecrets(env);
+  if (encryptionSecrets.length === 0) {
+    throw new Error("MFA_ENCRYPTION_KEY is not configured");
+  }
+  if (!storedSecret.startsWith(`${totpSecretEnvelopePrefix}$`)) {
+    return { secretBase32: storedSecret, needsRotation: true };
+  }
+
+  const [prefix, keyId, ivValue, ciphertextValue, extra] = storedSecret.split("$");
+  if (
+    prefix !== totpSecretEnvelopePrefix ||
+    !keyId ||
+    !ivValue ||
+    !ciphertextValue ||
+    extra
+  ) {
+    throw new Error("Stored TOTP secret envelope is invalid");
+  }
+  const iv = fromBase64Url(ivValue);
+  const ciphertext = fromBase64Url(ciphertextValue);
+  if (iv.length !== 12 || ciphertext.length < 16) {
+    throw new Error("Stored TOTP secret envelope is invalid");
+  }
+
+  const primaryKeyId = await mfaEncryptionKeyId(encryptionSecrets[0]);
+  const orderedSecrets = (
+    await Promise.all(
+      encryptionSecrets.map(async (encryptionSecret, index) => ({
+        encryptionSecret,
+        index,
+        keyId: await mfaEncryptionKeyId(encryptionSecret)
+      }))
+    )
+  ).sort((left, right) => Number(right.keyId === keyId) - Number(left.keyId === keyId));
+  for (const candidate of orderedSecrets) {
+    try {
+      const plaintext = await crypto.subtle.decrypt(
+        {
+          name: "AES-GCM",
+          iv: toArrayBuffer(iv),
+          additionalData: toArrayBuffer(totpSecretAdditionalData(userId))
+        },
+        await importMfaEncryptionKey(candidate.encryptionSecret),
+        toArrayBuffer(ciphertext)
+      );
+      const secretBase32 = textDecoder.decode(plaintext);
+      if (!/^[A-Z2-7]+$/.test(secretBase32)) {
+        throw new Error("Stored TOTP secret is invalid");
+      }
+      return {
+        secretBase32,
+        needsRotation: candidate.index > 0 || keyId !== primaryKeyId
+      };
+    } catch {
+      continue;
+    }
+  }
+  throw new Error("Stored TOTP secret could not be decrypted");
+};
+
 const hashPassword = async (password: string) => {
   const salt = new Uint8Array(16);
   crypto.getRandomValues(salt);
@@ -1222,7 +1392,11 @@ const verifyPassword = async (password: string, storedHash: string) => {
   }
 
   const iterations = Number(iterationsValue);
-  if (!Number.isSafeInteger(iterations) || iterations < 100_000) {
+  if (
+    !Number.isSafeInteger(iterations) ||
+    iterations < 100_000 ||
+    iterations > maximumAcceptedPasswordIterations
+  ) {
     return false;
   }
 
@@ -1253,6 +1427,15 @@ const verifyPassword = async (password: string, storedHash: string) => {
   } catch {
     return false;
   }
+};
+
+const passwordHashNeedsUpgrade = (storedHash: string) => {
+  const [algorithm, iterationsValue] = storedHash.split("$");
+  if (algorithm !== "pbkdf2-sha256" || !iterationsValue) {
+    return false;
+  }
+  const iterations = Number(iterationsValue);
+  return Number.isSafeInteger(iterations) && iterations < passwordIterations;
 };
 
 const getCookie = (request: Request, name: string) => {
@@ -1346,7 +1529,7 @@ const issueCsrfToken = async (
   return csrf.token;
 };
 
-const validateCsrf = async (context: AppContext) => {
+export const validateCsrf = async (context: AppContext) => {
   const sessionToken = getCookie(context.req.raw, sessionCookieName);
   const nonce = getCookie(context.req.raw, csrfCookieName);
   const submitted = context.req.header(csrfHeaderName);
@@ -1403,6 +1586,9 @@ const requireRecentSessionAuth = async (
        FROM auth_sessions
        WHERE session_hash = ?
          AND user_id = ?
+         AND auth_version = (
+           SELECT auth_version FROM users WHERE users.id = auth_sessions.user_id
+         )
          AND datetime(expires_at) > datetime('now')
        LIMIT 1`
     )
@@ -1423,7 +1609,7 @@ const requireRecentSessionAuth = async (
   return undefined;
 };
 
-const enforceRateLimit = async (
+export const enforceRateLimit = async (
   context: AppContext,
   params: {
     action: string;
@@ -1442,18 +1628,24 @@ const enforceRateLimit = async (
     ? `user:${params.userId}`
     : `ip:${requestClientIp(context)}`;
   const identifierHash = await sha256(`${params.action}:${subject}`);
-
-  const existing = await context.env.DB.prepare(
-    `SELECT window_start, count
-     FROM api_rate_limits
-     WHERE identifier_hash = ?
-       AND action = ?
-     LIMIT 1`
+  const result = await context.env.DB.prepare(
+    `INSERT INTO api_rate_limits (identifier_hash, action, window_start, count, updated_at)
+     VALUES (?, ?, ?, 1, CURRENT_TIMESTAMP)
+     ON CONFLICT(identifier_hash, action) DO UPDATE SET
+       window_start = excluded.window_start,
+       count = CASE
+         WHEN api_rate_limits.window_start = excluded.window_start
+           THEN api_rate_limits.count + 1
+         ELSE 1
+       END,
+       updated_at = CURRENT_TIMESTAMP
+     WHERE api_rate_limits.window_start <> excluded.window_start
+        OR api_rate_limits.count < ?`
   )
-    .bind(identifierHash, params.action)
-    .first<{ window_start: number; count: number }>();
+    .bind(identifierHash, params.action, windowStart, params.limit)
+    .run();
 
-  if (existing?.window_start === windowStart && existing.count >= params.limit) {
+  if ((result.meta.changes ?? 0) === 0) {
     const retryAfter = Math.max(1, windowStart + params.windowSeconds - now);
     context.header("Retry-After", String(retryAfter));
     return context.json(
@@ -1461,18 +1653,6 @@ const enforceRateLimit = async (
       429
     );
   }
-
-  const count = existing?.window_start === windowStart ? existing.count + 1 : 1;
-  await context.env.DB.prepare(
-    `INSERT INTO api_rate_limits (identifier_hash, action, window_start, count, updated_at)
-     VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-     ON CONFLICT(identifier_hash, action) DO UPDATE SET
-       window_start = excluded.window_start,
-       count = excluded.count,
-       updated_at = CURRENT_TIMESTAMP`
-  )
-    .bind(identifierHash, params.action, windowStart, count)
-    .run();
 
   return undefined;
 };
@@ -1508,6 +1688,32 @@ const recordArtworkView = async (
     .bind(artworkId)
     .run();
   return true;
+};
+
+const novelViewThrottleSeconds = 24 * hourSeconds;
+
+const recordNovelView = async (
+  db: D1Database,
+  novelId: string,
+  viewer: CurrentUser | undefined,
+  creatorId: string
+) => {
+  if (!viewer || viewer.id === creatorId) {
+    return false;
+  }
+
+  const countedAt = Math.floor(Date.now() / 1000);
+  const result = await db
+    .prepare(
+      `INSERT INTO novel_view_throttles (novel_id, viewer_user_id, last_counted_epoch)
+       VALUES (?, ?, ?)
+       ON CONFLICT(novel_id, viewer_user_id) DO UPDATE SET
+         last_counted_epoch = excluded.last_counted_epoch
+       WHERE novel_view_throttles.last_counted_epoch <= excluded.last_counted_epoch - ?`
+    )
+    .bind(novelId, viewer.id, countedAt, novelViewThrottleSeconds)
+    .run();
+  return (result.meta.changes ?? 0) > 0;
 };
 
 const toIsoAfterSeconds = (seconds: number) =>
@@ -1906,7 +2112,7 @@ const asCreatorDiscoverySort = (
 ): CreatorDiscoverySort =>
   value === "active" || value === "newest" ? value : "popular";
 
-const asRankingPeriod = (value: string | null | undefined): RankingPeriod =>
+export const asRankingPeriod = (value: string | null | undefined): RankingPeriod =>
   value === "weekly" ? "weekly" : "daily";
 
 const tagCounts = (artworks: Artwork[]) => {
@@ -1929,7 +2135,7 @@ const decodeTagValue = (value: string) => {
   }
 };
 
-const normalizeTagName = (value: string) =>
+export const normalizeTagName = (value: string) =>
   decodeTagValue(value)
     .replace(/^#/, "")
     .trim()
@@ -1956,7 +2162,7 @@ const uniqueTags = (tags: string[], limit = maxExpandedArtworkTags) => {
   return result;
 };
 
-const parseTagInput = (value: string) =>
+export const parseTagInput = (value: string) =>
   uniqueTags(value.split(","), maxExplicitArtworkTags);
 
 const aliasFromRow = (row: TagAliasRow): TagAlias => ({
@@ -2042,7 +2248,7 @@ const expandImpliedTags = async (db: D1Database, tags: string[]) => {
   return Array.from(seen);
 };
 
-const canonicalizeArtworkTags = async (db: D1Database, tags: string[]) => {
+export const canonicalizeArtworkTags = async (db: D1Database, tags: string[]) => {
   const explicitTags = uniqueTags(tags, maxExplicitArtworkTags);
   const seedTags = explicitTags.length > 0 ? explicitTags : ["original"];
   const aliasedTags = await resolveTagAliases(db, seedTags);
@@ -2069,7 +2275,7 @@ const novelTagInsertStatements = (db: D1Database, novelId: string, tags: string[
       .bind(novelId, tag)
   );
 
-const replaceNovelTags = async (db: D1Database, novelId: string, tags: string[]) => {
+export const replaceNovelTags = async (db: D1Database, novelId: string, tags: string[]) => {
   await db.batch([
     db.prepare("DELETE FROM novel_tags WHERE novel_id = ?").bind(novelId),
     ...novelTagInsertStatements(db, novelId, tags)
@@ -2496,7 +2702,7 @@ type ArtworkRow = {
   creator_profile_visibility: string;
 };
 
-type NovelRow = {
+export type NovelRow = {
   id: string;
   creator_id: string;
   title: string;
@@ -2548,6 +2754,7 @@ type NovelSeriesRow = {
   user_follower_count: number | null;
   user_following: number | null;
   user_profile_visibility: string;
+  user_suspended_at: string | null;
 };
 
 type ReadingListRow = {
@@ -2568,9 +2775,10 @@ type ReadingListRow = {
   user_follower_count: number | null;
   user_following: number | null;
   user_profile_visibility: string;
+  user_suspended_at: string | null;
 };
 
-type ReadingProgressRow = {
+export type ReadingProgressRow = {
   novel_id: string;
   last_position: number;
   scroll_percent: number;
@@ -2580,6 +2788,7 @@ type ReadingProgressRow = {
 type ArtworkImageRow = {
   id: string;
   artwork_id: string;
+  object_key?: string | null;
   image_url: string;
   thumbnail_url: string;
   width: number;
@@ -2768,6 +2977,7 @@ type UserRow = {
   username: string;
   display_name: string;
   password_hash: string;
+  auth_version: number;
   role: string;
   email_verified_at: string | null;
   date_of_birth: string | null;
@@ -2825,6 +3035,78 @@ type TotpCredentialRow = {
   enabled_at: string | null;
 };
 
+const rotateTotpCredentialIfNeeded = async (
+  db: D1Database,
+  env: Bindings,
+  credential: TotpCredentialRow,
+  decrypted: { secretBase32: string; needsRotation: boolean }
+) => {
+  if (!decrypted.needsRotation) {
+    return;
+  }
+  const encryptedSecret = await encryptTotpSecret(
+    env,
+    credential.user_id,
+    decrypted.secretBase32
+  );
+  await db
+    .prepare(
+      `UPDATE user_totp_credentials
+       SET secret_base32 = ?,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE user_id = ?
+         AND secret_base32 = ?`
+    )
+    .bind(encryptedSecret, credential.user_id, credential.secret_base32)
+    .run();
+};
+
+const rotateStoredTotpCredentials = async (db: D1Database, env: Bindings) => {
+  const primarySecret = mfaEncryptionSecrets(env)[0];
+  if (!primarySecret) {
+    return;
+  }
+  const primaryKeyId = await mfaEncryptionKeyId(primarySecret);
+  const credentials = await db
+    .prepare(
+      `SELECT user_id, secret_base32, enabled_at
+       FROM user_totp_credentials
+       WHERE secret_base32 NOT LIKE ?
+       ORDER BY updated_at, user_id
+       LIMIT ?`
+    )
+    .bind(
+      `${totpSecretEnvelopePrefix}$${primaryKeyId}$%`,
+      mfaCredentialRotationBatchSize
+    )
+    .all<TotpCredentialRow>();
+
+  for (const credential of credentials.results) {
+    try {
+      const decrypted = await decryptTotpSecret(env, credential.user_id, credential.secret_base32);
+      await rotateTotpCredentialIfNeeded(db, env, credential, {
+        ...decrypted,
+        needsRotation: true
+      });
+    } catch (error) {
+      console.warn("Unable to rotate stored TOTP credential", credential.user_id, error);
+      try {
+        await db
+          .prepare(
+            `UPDATE user_totp_credentials
+             SET updated_at = CURRENT_TIMESTAMP
+             WHERE user_id = ?
+               AND secret_base32 = ?`
+          )
+          .bind(credential.user_id, credential.secret_base32)
+          .run();
+      } catch (touchError) {
+        console.warn("Unable to defer malformed TOTP credential", credential.user_id, touchError);
+      }
+    }
+  }
+};
+
 type EmailMfaSettingsRow = {
   user_id: string;
   enabled_at: string;
@@ -2853,9 +3135,11 @@ type AuthProviderAccountRow = {
 type MfaChallengeRow = {
   id: string;
   user_id: string;
+  auth_version: number;
   email_code_hash: string | null;
   client_ip_hash: string;
   user_agent: string;
+  attempt_count: number;
 };
 
 type PasskeyRow = {
@@ -2916,11 +3200,11 @@ type CreatorAnalyticsArtworkRow = ArtworkRow & {
   views_7d: number | null;
 };
 
-type CreatorNovelAnalyticsRow = NovelRow & {
+export type CreatorNovelAnalyticsRow = NovelRow & {
   views_7d: number | null;
 };
 
-type DailyAnalyticsRow = {
+export type DailyAnalyticsRow = {
   day: string;
   count: number;
 };
@@ -2934,7 +3218,7 @@ type TurnstileResponse = {
   cdata?: string;
 };
 
-const parseTags = (value: string) => {
+export const parseTags = (value: string) => {
   try {
     const parsed = JSON.parse(value) as unknown;
     if (Array.isArray(parsed)) {
@@ -2946,14 +3230,14 @@ const parseTags = (value: string) => {
   return [];
 };
 
-const asMatureRating = (value: string | null | undefined): MatureRating => {
+export const asMatureRating = (value: string | null | undefined): MatureRating => {
   if (value === "adult" || value === "restricted") {
     return value;
   }
   return "general";
 };
 
-const asMatureFilter = (value: string | null | undefined): MatureFilter => {
+export const asMatureFilter = (value: string | null | undefined): MatureFilter => {
   if (value === "adult" || value === "restricted" || value === "general") {
     return value;
   }
@@ -2967,7 +3251,7 @@ const asArtworkVisibility = (value: string | null | undefined): ArtworkVisibilit
   return "public";
 };
 
-const asNovelVisibility = (value: string | null | undefined): NovelVisibility => {
+export const asNovelVisibility = (value: string | null | undefined): NovelVisibility => {
   if (value === "private" || value === "unlisted") {
     return value;
   }
@@ -3420,18 +3704,14 @@ const mediaKeyFromUrl = (url: string) => {
   }
 };
 
-const configuredArtworkMediaBaseUrl = (env?: Partial<ArtworkMediaEnv>) =>
-  (env?.PUBLIC_ARTWORK_MEDIA_URL ?? defaultArtworkMediaBaseUrl).trim().replace(/\/+$/, "");
-
-const artworkMediaUrl = (key: string, env?: Partial<ArtworkMediaEnv>) => {
-  const baseUrl = configuredArtworkMediaBaseUrl(env);
+const artworkMediaUrl = (key: string) => {
   const safeKey = key.replace(/^\/+/, "");
-  return baseUrl ? `${baseUrl}/${safeKey}` : `/media/${safeKey}`;
+  return `/media/${safeKey}`;
 };
 
-const normalizedArtworkImageUrl = (url: string, env?: Partial<ArtworkMediaEnv>) => {
+const normalizedArtworkImageUrl = (url: string) => {
   const key = mediaKeyFromUrl(url);
-  return key.startsWith("artworks/") ? artworkMediaUrl(key, env) : url;
+  return key.startsWith("artworks/") ? artworkMediaUrl(key) : url;
 };
 
 const mediaThumbnailUrl = (url: string) => {
@@ -3439,9 +3719,9 @@ const mediaThumbnailUrl = (url: string) => {
   return key ? `/media-thumbnail/${key}` : url;
 };
 
-const imageFromRow = (row: ArtworkImageRow, env?: Partial<ArtworkMediaEnv>): ArtworkImage => ({
+const imageFromRow = (row: ArtworkImageRow): ArtworkImage => ({
   id: row.id,
-  imageUrl: normalizedArtworkImageUrl(row.image_url, env),
+  imageUrl: normalizedArtworkImageUrl(row.image_url),
   thumbnailUrl: mediaThumbnailUrl(row.image_url || row.thumbnail_url),
   width: row.width,
   height: row.height,
@@ -3449,12 +3729,9 @@ const imageFromRow = (row: ArtworkImageRow, env?: Partial<ArtworkMediaEnv>): Art
   position: row.position
 });
 
-const fallbackImageFromArtworkRow = (
-  row: ArtworkRow,
-  env?: Partial<ArtworkMediaEnv>
-): ArtworkImage => ({
+const fallbackImageFromArtworkRow = (row: ArtworkRow): ArtworkImage => ({
   id: `${row.id}_cover`,
-  imageUrl: normalizedArtworkImageUrl(row.image_url, env),
+  imageUrl: normalizedArtworkImageUrl(row.image_url),
   thumbnailUrl: mediaThumbnailUrl(row.image_url || row.thumbnail_url),
   width: row.width,
   height: row.height,
@@ -3462,16 +3739,16 @@ const fallbackImageFromArtworkRow = (
   position: 0
 });
 
-const artworkFromRow = (row: ArtworkRow, env?: Partial<ArtworkMediaEnv>): Artwork => ({
+const artworkFromRow = (row: ArtworkRow): Artwork => ({
   id: row.id,
   title: row.title,
   caption: row.caption,
-  imageUrl: normalizedArtworkImageUrl(row.image_url, env),
+  imageUrl: normalizedArtworkImageUrl(row.image_url),
   thumbnailUrl: mediaThumbnailUrl(row.image_url || row.thumbnail_url),
   width: row.width,
   height: row.height,
   dominantColor: row.dominant_color,
-  images: [fallbackImageFromArtworkRow(row, env)],
+  images: [fallbackImageFromArtworkRow(row)],
   tags: parseTags(row.tags_json),
   likeCount: row.like_count,
   liked: false,
@@ -3496,9 +3773,9 @@ const artworkFromRow = (row: ArtworkRow, env?: Partial<ArtworkMediaEnv>): Artwor
   }
 });
 
-const fallbackNovels: Novel[] = [];
+export const fallbackNovels: Novel[] = [];
 
-const excerptFromBody = (body: string) => {
+export const excerptFromBody = (body: string) => {
   const normalized = body.replace(/\s+/g, " ").trim();
   if (normalized.length <= 180) {
     return normalized;
@@ -3506,7 +3783,7 @@ const excerptFromBody = (body: string) => {
   return `${normalized.slice(0, 177).trimEnd()}...`;
 };
 
-const estimateWordCount = (body: string) =>
+export const estimateWordCount = (body: string) =>
   body.trim().split(/\s+/).filter(Boolean).length;
 
 const slugifyTocId = (value: string, fallbackIndex: number) =>
@@ -3547,7 +3824,7 @@ const parseNovelToc = (value: string | null | undefined) => {
   return [];
 };
 
-const extractNovelToc = (content: string, format: NovelContentFormat) => {
+export const extractNovelToc = (content: string, format: NovelContentFormat) => {
   if (format !== "markdown") {
     return [] as NovelTocItem[];
   }
@@ -3567,7 +3844,7 @@ const extractNovelToc = (content: string, format: NovelContentFormat) => {
     .filter((item): item is NovelTocItem => Boolean(item));
 };
 
-const novelFromRow = (row: NovelRow, viewer?: CurrentUser): Novel => {
+export const novelFromRow = (row: NovelRow, viewer?: CurrentUser): Novel => {
   const wordCount = row.word_count && row.word_count > 0 ? row.word_count : estimateWordCount(row.body);
   const excerpt = row.excerpt?.trim() || row.description?.trim() || excerptFromBody(row.body);
   const contentFormat = row.content_format === "plain" ? "plain" : "markdown";
@@ -3734,7 +4011,7 @@ const adminUserFromRow = (row: Omit<UserRow, "password_hash">): AdminUserSummary
 const asBookmarkVisibility = (value: string | null | undefined): BookmarkVisibility =>
   value === "private" ? "private" : "public";
 
-const asProfileVisibility = (value: string | null | undefined): ProfileVisibility => {
+export const asProfileVisibility = (value: string | null | undefined): ProfileVisibility => {
   if (value === "members" || value === "private") {
     return value;
   }
@@ -3760,7 +4037,10 @@ const publicAuthUser = (user: AuthUser): AuthUser => ({
   storage: user.storage
 });
 
-const ensureCreatorIdentity = async (db: D1Database, user: CurrentUser) => {
+export const ensureCreatorIdentity = async (
+  db: D1Database,
+  user: Pick<CurrentUser, "id" | "username" | "displayName">
+) => {
   await db
     .prepare(
       `INSERT INTO creators (id, handle, display_name, avatar_url, bio)
@@ -3803,6 +4083,387 @@ const uploadStorageLimitMessage = (storage: UserStorage, requestedImages: number
   const requestedLabel = `${requestedImages} image${requestedImages === 1 ? "" : "s"}`;
   const remainingLabel = `${storage.remainingImages} image${storage.remainingImages === 1 ? "" : "s"}`;
   return `Storage limit reached. You can upload ${remainingLabel} now, but selected ${requestedLabel}. Spend site credits to unlock more slots.`;
+};
+
+export const multipartRequestSizeError = (
+  context: AppContext,
+  maxFileBytes: number,
+  tooLargeMessage: string
+) => {
+  const value = context.req.header("content-length")?.trim();
+  if (!value || !/^\d+$/.test(value)) {
+    return context.json({ message: "Content-Length is required for file uploads." }, 411);
+  }
+  const contentLength = Number(value);
+  if (
+    !Number.isSafeInteger(contentLength) ||
+    contentLength > maxFileBytes + multipartRequestOverheadBytes
+  ) {
+    return context.json({ message: tooLargeMessage }, 413);
+  }
+  return undefined;
+};
+
+const artworkUploadTotalSize = (files: File[]) =>
+  files.reduce((total, file) => total + file.size, 0);
+
+const reserveArtworkUploadSlots = async (
+  db: D1Database,
+  userId: string,
+  imageCount: number,
+  artworkId: string | null = null
+) => {
+  await db
+    .prepare(
+      `DELETE FROM artwork_upload_reservations
+       WHERE rowid IN (
+         SELECT rowid
+         FROM artwork_upload_reservations INDEXED BY idx_artwork_upload_reservations_expires
+         WHERE expires_at <= ${d1IsoNowSql}
+         ORDER BY expires_at
+         LIMIT ?
+       )`
+    )
+    .bind(expiredUploadReservationPruneBatchSize)
+    .run();
+  const reservationId = `upr_${crypto.randomUUID().replaceAll("-", "")}`;
+  const expiresAt = new Date(Date.now() + 15 * minuteSeconds * 1000).toISOString();
+  const result = await db
+    .prepare(
+      `INSERT INTO artwork_upload_reservations
+        (id, user_id, artwork_id, image_count, expires_at)
+       SELECT ?, ?, ?, ?, ?
+       WHERE EXISTS (
+         SELECT 1
+         FROM users
+         WHERE users.id = ?
+           AND (
+             ?
+             + COALESCE(users.storage_bonus_credits, 0)
+             + COALESCE(users.storage_credit_unlocked_slots, 0)
+             - (
+               SELECT COUNT(artwork_images.id)
+               FROM artworks
+               JOIN artwork_images ON artwork_images.artwork_id = artworks.id
+               WHERE artworks.creator_id = users.id
+             )
+             - (
+               SELECT COALESCE(SUM(reservations.image_count), 0)
+               FROM artwork_upload_reservations AS reservations
+               WHERE reservations.user_id = users.id
+                 AND reservations.expires_at > ${d1IsoNowSql}
+             )
+           ) >= ?
+       )
+         AND (
+           ? IS NULL
+           OR (
+             (
+               SELECT COUNT(*)
+               FROM artwork_images
+               WHERE artwork_images.artwork_id = ?
+             )
+             + (
+               SELECT COALESCE(SUM(reservations.image_count), 0)
+               FROM artwork_upload_reservations AS reservations
+               WHERE reservations.artwork_id = ?
+                 AND reservations.expires_at > ${d1IsoNowSql}
+             )
+             + ?
+           ) <= ?
+       )`
+    )
+    .bind(
+      reservationId,
+      userId,
+      artworkId,
+      imageCount,
+      expiresAt,
+      userId,
+      baseStorageImageLimit,
+      imageCount,
+      artworkId,
+      artworkId,
+      artworkId,
+      imageCount,
+      maxUploadFiles
+    )
+    .run();
+  return (result.meta.changes ?? 0) > 0 ? reservationId : null;
+};
+
+const uniqueManagedMediaKeys = (objectKeys: string[]) =>
+  Array.from(
+    new Set(
+      objectKeys.filter(
+        (key) =>
+          (key.startsWith("artworks/") || key.startsWith("profiles/")) && !key.includes("..")
+      )
+    )
+  );
+
+const activeMediaCleanupIntentsSql = (objectKeyCount: number) =>
+  `(SELECT COUNT(*)
+    FROM media_cleanup_jobs
+    WHERE object_key IN (${Array.from({ length: objectKeyCount }, () => "?").join(", ")})
+      AND not_before > ${d1IsoNowSql}) = ?`;
+
+const mediaCleanupTimestamp = (delaySeconds = 0) =>
+  new Date(Date.now() + delaySeconds * 1000).toISOString();
+
+const newMediaOperationToken = () => `med_${crypto.randomUUID().replaceAll("-", "")}`;
+
+const mediaCleanupJobStatement = (
+  db: D1Database,
+  objectKey: string,
+  notBefore: string
+) =>
+  db
+    .prepare(
+      `INSERT INTO media_cleanup_jobs
+        (object_key, not_before, attempts, last_error, created_at, updated_at)
+       VALUES (?, ?, 0, NULL, ${d1IsoNowSql}, ${d1IsoNowSql})
+       ON CONFLICT(object_key) DO UPDATE SET
+         not_before = CASE
+           WHEN excluded.not_before < media_cleanup_jobs.not_before
+             THEN excluded.not_before
+           ELSE media_cleanup_jobs.not_before
+         END,
+         updated_at = ${d1IsoNowSql}`
+    )
+    .bind(objectKey, notBefore);
+
+const queueMediaCleanupJobs = async (
+  db: D1Database,
+  objectKeys: string[],
+  delaySeconds = 0
+) => {
+  const keys = uniqueManagedMediaKeys(objectKeys);
+  if (keys.length === 0) {
+    return;
+  }
+  const notBefore = mediaCleanupTimestamp(delaySeconds);
+  await db.batch(keys.map((key) => mediaCleanupJobStatement(db, key, notBefore)));
+};
+
+const expediteMediaCleanupJobs = async (db: D1Database, objectKeys: string[]) => {
+  const keys = uniqueManagedMediaKeys(objectKeys);
+  if (keys.length === 0) {
+    return;
+  }
+  await db.batch(
+    keys.map((key) =>
+      db
+        .prepare(
+          `UPDATE media_cleanup_jobs
+           SET not_before = ${d1IsoNowSql},
+               updated_at = ${d1IsoNowSql}
+           WHERE object_key = ?`
+        )
+        .bind(key)
+    )
+  );
+};
+
+const abandonArtworkUpload = async (
+  db: D1Database,
+  reservationId: string,
+  objectKeys: string[]
+) => {
+  const keys = uniqueManagedMediaKeys(objectKeys);
+  try {
+    await db.batch([
+      ...keys.map((key) =>
+        db
+          .prepare(
+            `UPDATE media_cleanup_jobs
+             SET not_before = ${d1IsoNowSql},
+                 updated_at = ${d1IsoNowSql}
+             WHERE object_key = ?`
+          )
+          .bind(key)
+      ),
+      db.prepare("DELETE FROM artwork_upload_reservations WHERE id = ?").bind(reservationId)
+    ]);
+  } catch (error) {
+    console.warn("Unable to mark abandoned artwork upload for cleanup", error);
+  }
+};
+
+const deleteQueuedMediaKeys = async (
+  db: D1Database,
+  bucket: R2Bucket,
+  objectKeys: string[]
+) => {
+  const keys = uniqueManagedMediaKeys(objectKeys);
+  if (keys.length === 0) {
+    return;
+  }
+  const results = await Promise.allSettled(keys.map((key) => bucket.delete(key)));
+  const deletedKeys: string[] = [];
+  results.forEach((result, index) => {
+    const key = keys[index];
+    if (!key) {
+      return;
+    }
+    if (result.status === "fulfilled") {
+      deletedKeys.push(key);
+    } else {
+      console.warn("Unable to delete queued media object", key, result.reason);
+    }
+  });
+  if (deletedKeys.length === 0) {
+    return;
+  }
+  try {
+    await db.batch(
+      deletedKeys.map((key) =>
+        db.prepare("DELETE FROM media_cleanup_jobs WHERE object_key = ?").bind(key)
+      )
+    );
+  } catch (error) {
+    console.warn("Unable to acknowledge deleted media cleanup jobs", error);
+  }
+};
+
+const mediaObjectIsReferenced = async (db: D1Database, objectKey: string) => {
+  const parts = objectKey.split("/").filter(Boolean);
+  if (parts[0] === "artworks" && parts[1]) {
+    const rows = await db
+      .prepare(
+        `SELECT image_url, thumbnail_url, NULL AS object_key
+         FROM artworks
+         WHERE id = ?
+         UNION ALL
+         SELECT image_url, thumbnail_url, object_key
+         FROM artwork_images
+         WHERE artwork_id = ?`
+      )
+      .bind(parts[1], parts[1])
+      .all<{ image_url: string; thumbnail_url: string; object_key: string | null }>();
+    return rows.results.some(
+      (row) =>
+        row.object_key === objectKey ||
+        mediaKeyFromUrl(row.image_url) === objectKey ||
+        mediaKeyFromUrl(row.thumbnail_url) === objectKey
+    );
+  }
+  if (parts[0] === "profiles" && parts[1]) {
+    const row = await db
+      .prepare("SELECT avatar_url FROM creators WHERE id = ? LIMIT 1")
+      .bind(parts[1])
+      .first<{ avatar_url: string }>();
+    return mediaKeyFromUrl(row?.avatar_url ?? "") === objectKey;
+  }
+  return true;
+};
+
+const recordMediaCleanupFailure = async (
+  db: D1Database,
+  objectKey: string,
+  attempts: number,
+  error: unknown
+) => {
+  const delaySeconds = Math.min(hourSeconds * 24, minuteSeconds * 2 ** Math.min(attempts, 10));
+  try {
+    await db
+      .prepare(
+        `UPDATE media_cleanup_jobs
+         SET attempts = attempts + 1,
+             last_error = ?,
+             not_before = ?,
+             updated_at = ${d1IsoNowSql}
+         WHERE object_key = ?`
+      )
+      .bind(
+        (error instanceof Error ? error.message : String(error)).slice(0, 500),
+        mediaCleanupTimestamp(delaySeconds),
+        objectKey
+      )
+      .run();
+  } catch (updateError) {
+    console.warn("Unable to record media cleanup failure", objectKey, updateError);
+  }
+};
+
+const drainDueMediaCleanupJobs = async (db: D1Database, bucket: R2Bucket) => {
+  const jobs = await db
+    .prepare(
+      `SELECT object_key, attempts
+       FROM media_cleanup_jobs
+       WHERE not_before <= ${d1IsoNowSql}
+       ORDER BY not_before, created_at
+       LIMIT ?`
+    )
+    .bind(mediaCleanupBatchSize)
+    .all<{ object_key: string; attempts: number }>();
+  for (const job of jobs.results) {
+    try {
+      if (await mediaObjectIsReferenced(db, job.object_key)) {
+        await db
+          .prepare("DELETE FROM media_cleanup_jobs WHERE object_key = ?")
+          .bind(job.object_key)
+          .run();
+        continue;
+      }
+      await bucket.delete(job.object_key);
+      await db
+        .prepare("DELETE FROM media_cleanup_jobs WHERE object_key = ?")
+        .bind(job.object_key)
+        .run();
+    } catch (error) {
+      await recordMediaCleanupFailure(db, job.object_key, job.attempts, error);
+    }
+  }
+};
+
+const pruneScheduledD1Rows = async (db: D1Database) => {
+  const now = Date.now();
+  const artworkViewCutoff = new Date(now - 30 * 24 * hourSeconds * 1000)
+    .toISOString()
+    .slice(0, 10);
+  const rateLimitCutoff = new Date(now - 7 * 24 * hourSeconds * 1000)
+    .toISOString()
+    .replace("T", " ")
+    .slice(0, 19);
+  await db.batch([
+    db
+      .prepare(
+        `DELETE FROM artwork_views
+         WHERE rowid IN (
+           SELECT rowid
+           FROM artwork_views INDEXED BY idx_artwork_views_date_artwork
+           WHERE viewed_on < ?
+           ORDER BY viewed_on
+           LIMIT ?
+         )`
+      )
+      .bind(artworkViewCutoff, scheduledPruneBatchSize),
+    db
+      .prepare(
+        `DELETE FROM api_rate_limits
+         WHERE rowid IN (
+           SELECT rowid
+           FROM api_rate_limits INDEXED BY idx_api_rate_limits_updated
+           WHERE updated_at < ?
+           ORDER BY updated_at
+           LIMIT ?
+         )`
+      )
+      .bind(rateLimitCutoff, scheduledPruneBatchSize),
+    db
+      .prepare(
+        `DELETE FROM artwork_upload_reservations
+         WHERE rowid IN (
+           SELECT rowid
+           FROM artwork_upload_reservations INDEXED BY idx_artwork_upload_reservations_expires
+           WHERE expires_at <= ${d1IsoNowSql}
+           ORDER BY expires_at
+           LIMIT ?
+         )`
+      )
+      .bind(scheduledPruneBatchSize)
+  ]);
 };
 
 const awardLoginSiteCredits = async (db: D1Database, userId: string) => {
@@ -3877,7 +4538,7 @@ type TurnstileAction =
   | "password-reset"
   | "password-reset-confirm";
 
-const verifyTurnstile = async (
+export const verifyTurnstile = async (
   context: AppContext,
   token: string,
   expectedAction: TurnstileAction
@@ -3902,7 +4563,8 @@ const verifyTurnstile = async (
       "https://challenges.cloudflare.com/turnstile/v0/siteverify",
       {
         method: "POST",
-        body: formData
+        body: formData,
+        signal: AbortSignal.timeout(outboundFetchTimeoutMs)
       }
     );
     result = (await response.json()) as TurnstileResponse;
@@ -3920,7 +4582,7 @@ const verifyTurnstile = async (
   return { ok: true };
 };
 
-const escapeHeader = (value: string) => value.replace(/[\r\n"]/g, "");
+export const escapeHeader = (value: string) => value.replace(/[\r\n"]/g, "");
 
 const escapeHtml = (value: string) =>
   value
@@ -3996,12 +4658,17 @@ const sendAccountEmail = async (
     console.warn(`${logLabel} email binding is not configured; email was not sent.`);
     return;
   }
+  const from = validEmailSender(env);
+  if (!from) {
+    console.warn(`${logLabel} sender address is not configured; email was not sent.`);
+    return;
+  }
 
   const message = new EmailMessage(
-    env.AUTH_EMAIL_FROM,
+    from,
     to,
     buildAccountEmail({
-      from: env.AUTH_EMAIL_FROM,
+      from,
       to,
       subject,
       lines
@@ -4019,7 +4686,11 @@ const sendVerificationEmail = async (
   user: AuthUser,
   verificationToken: string
 ) => {
-  const appUrl = env.PUBLIC_APP_URL.replace(/\/$/, "");
+  const appUrl = publicAppUrl(env);
+  if (!appUrl) {
+    console.warn("PUBLIC_APP_URL is not configured; verification email was not sent.");
+    return;
+  }
   const verificationUrl = `${appUrl}/email-confirmation?kind=verify&token=${encodeURIComponent(
     verificationToken
   )}`;
@@ -4027,13 +4698,18 @@ const sendVerificationEmail = async (
     console.warn("Verification email binding is not configured; email was not sent.");
     return;
   }
+  const from = validEmailSender(env);
+  if (!from) {
+    console.warn("Verification email sender address is not configured; email was not sent.");
+    return;
+  }
 
   const message = new EmailMessage(
-    env.AUTH_EMAIL_FROM,
+    from,
     user.email,
     buildVerificationEmail({
-      appName: env.PUBLIC_APP_NAME,
-      from: env.AUTH_EMAIL_FROM,
+      appName: publicAppName(env),
+      from,
       to: user.email,
       displayName: user.displayName,
       verificationUrl
@@ -4051,16 +4727,21 @@ const sendPasswordResetEmail = async (
   user: AuthUser,
   resetToken: string
 ) => {
-  const appUrl = env.PUBLIC_APP_URL.replace(/\/$/, "");
+  const appUrl = publicAppUrl(env);
+  if (!appUrl) {
+    console.warn("PUBLIC_APP_URL is not configured; password reset email was not sent.");
+    return;
+  }
   const resetUrl = `${appUrl}/?resetToken=${encodeURIComponent(resetToken)}`;
+  const appName = publicAppName(env);
   await sendAccountEmail(
     env,
     user.email,
-    `Reset your ${env.PUBLIC_APP_NAME} password`,
+    `Reset your ${appName} password`,
     [
       `Hi ${user.displayName},`,
       "",
-      `Reset your ${env.PUBLIC_APP_NAME} password by opening this link:`,
+      `Reset your ${appName} password by opening this link:`,
       resetUrl,
       "",
       "This link expires in 1 hour.",
@@ -4077,18 +4758,23 @@ const sendEmailChangeConfirmation = async (
   newEmail: string,
   token: string
 ) => {
-  const appUrl = env.PUBLIC_APP_URL.replace(/\/$/, "");
+  const appUrl = publicAppUrl(env);
+  if (!appUrl) {
+    console.warn("PUBLIC_APP_URL is not configured; email change confirmation was not sent.");
+    return;
+  }
   const confirmationUrl = `${appUrl}/email-confirmation?kind=change&token=${encodeURIComponent(
     token
   )}`;
+  const appName = publicAppName(env);
   await sendAccountEmail(
     env,
     newEmail,
-    `Confirm your ${env.PUBLIC_APP_NAME} email change`,
+    `Confirm your ${appName} email change`,
     [
       `Hi ${user.displayName},`,
       "",
-      `Confirm this address for your ${env.PUBLIC_APP_NAME} account by opening this link:`,
+      `Confirm this address for your ${appName} account by opening this link:`,
       confirmationUrl,
       "",
       "This link expires in 2 hours.",
@@ -4108,7 +4794,7 @@ const sendSecurityNoticeEmail = async (
   sendAccountEmail(
     env,
     user.email,
-    `${env.PUBLIC_APP_NAME}: ${subject}`,
+    `${publicAppName(env)}: ${subject}`,
     [`Hi ${user.displayName},`, "", ...lines],
     "security notice"
   );
@@ -4180,18 +4866,23 @@ const sendSecurityApprovalEmail = async (
   token: string,
   code: string
 ) => {
-  const appUrl = env.PUBLIC_APP_URL.replace(/\/$/, "");
+  const appUrl = publicAppUrl(env);
+  if (!appUrl) {
+    console.warn("PUBLIC_APP_URL is not configured; security approval email was not sent.");
+    return;
+  }
   const approvalUrl = `${appUrl}${securityApprovalPath}?token=${encodeURIComponent(
     token
   )}`;
+  const appName = publicAppName(env);
   await sendAccountEmail(
     env,
     user.email,
-    `${env.PUBLIC_APP_NAME}: approve security change`,
+    `${appName}: approve security change`,
     [
       `Hi ${user.displayName},`,
       "",
-      `Approve this request to ${securityApprovalActionLabel(action)} on your ${env.PUBLIC_APP_NAME} account:`,
+      `Approve this request to ${securityApprovalActionLabel(action)} on your ${appName} account:`,
       approvalUrl,
       "",
       `Backup code: ${code}`,
@@ -4245,6 +4936,13 @@ const emailConfirmationJson = (
 
 type LoginAuthMethod = "password" | "passkey" | "discord";
 
+class AuthStateChangedError extends Error {
+  constructor() {
+    super("Authentication state changed before the session was created.");
+    this.name = "AuthStateChangedError";
+  }
+}
+
 const createLoginPayload = async (
   context: AppContext,
   user: UserRow,
@@ -4262,25 +4960,35 @@ const createLoginPayload = async (
       : options.authMethod === "passkey"
         ? "passkey"
         : "password";
-  const earnedCredits = await awardLoginSiteCredits(db, user.id);
-  const responseUser = (await getUserRowById(db, user.id)) ?? user;
 
   let sessionToken: string;
   let csrfToken: string;
   try {
-    sessionToken = await createSession(db, context, user.id, sessionMaxAge);
+    sessionToken = await createSession(db, context, user.id, user.auth_version, sessionMaxAge);
     context.header("Set-Cookie", sessionCookie(context, sessionToken, cookieMaxAge), { append: true });
     csrfToken = await issueCsrfToken(context, sessionToken, cookieMaxAge);
   } catch (error) {
+    if (error instanceof AuthStateChangedError) {
+      return {
+        response: context.json(
+          { message: "Sign-in state changed. Try again with your current credentials." },
+          401
+        )
+      };
+    }
     console.error("Unable to create login session", error);
     context.header("Set-Cookie", clearSessionCookie(context), { append: true });
     context.header("Set-Cookie", clearCsrfCookie(context), { append: true });
     return { response: context.json({ message: "Unable to create login session." }, 500) };
   }
 
+  const earnedCredits = await awardLoginSiteCredits(db, user.id);
+  const responseUser = (await getUserRowById(db, user.id)) ?? user;
+
   if (notifyNewLocation) {
+    const appName = publicAppName(context.env);
     await sendSecurityNoticeEmail(context.env, authUserFromRow(responseUser), "New sign-in", [
-      `A ${authMethodLabel} sign-in to your ${context.env.PUBLIC_APP_NAME} account completed from a new network location.`,
+      `A ${authMethodLabel} sign-in to your ${appName} account completed from a new network location.`,
       "",
       `Browser: ${requestUserAgent(context)}`,
       "",
@@ -4463,16 +5171,21 @@ const redeemSecurityApprovalCode = async (
       continue;
     }
     const token = randomToken(32);
-    await db
+    const redeemed = await db
       .prepare(
         `UPDATE security_approval_tokens
          SET token_hash = ?,
              code_hash = NULL
          WHERE id = ?
-           AND consumed_at IS NULL`
+           AND code_hash = ?
+           AND consumed_at IS NULL
+           AND datetime(expires_at) > datetime('now')`
       )
-      .bind(await sha256(token), approval.id)
+      .bind(await sha256(token), approval.id, expectedHash)
       .run();
+    if ((redeemed.meta.changes ?? 0) === 0) {
+      continue;
+    }
     return {
       approval,
       payload: securityApprovalPayload(approval.payload_json),
@@ -4489,8 +5202,20 @@ const consumeSecurityApproval = async (
   action: SecurityApprovalAction,
   token: string
 ) => {
-  const approval = await getSecurityApproval(db, token);
-  if (!approval || approval.user_id !== userId || approval.action !== action) {
+  const approval = await db
+    .prepare(
+      `UPDATE security_approval_tokens
+       SET consumed_at = CURRENT_TIMESTAMP
+       WHERE token_hash = ?
+         AND user_id = ?
+         AND action = ?
+         AND consumed_at IS NULL
+         AND datetime(expires_at) > datetime('now')
+       RETURNING id, user_id, action, payload_json, return_to`
+    )
+    .bind(await sha256(token), userId, action)
+    .first<SecurityApprovalRow>();
+  if (!approval) {
     return {
       response: new Response(JSON.stringify({ message: "Approval link is invalid or expired." }), {
         status: 403,
@@ -4498,10 +5223,6 @@ const consumeSecurityApproval = async (
       })
     };
   }
-  await db
-    .prepare("UPDATE security_approval_tokens SET consumed_at = CURRENT_TIMESTAMP WHERE id = ?")
-    .bind(approval.id)
-    .run();
   return { approval, payload: securityApprovalPayload(approval.payload_json) };
 };
 
@@ -4509,26 +5230,36 @@ const createSession = async (
   db: D1Database,
   context: AppContext,
   userId: string,
+  expectedAuthVersion: number,
   maxAge = sessionDurationSeconds
 ) => {
+  if (!Number.isSafeInteger(expectedAuthVersion) || expectedAuthVersion < 1) {
+    throw new AuthStateChangedError();
+  }
   const token = randomToken(32);
   const sessionId = `ses_${crypto.randomUUID().replaceAll("-", "")}`;
   const sessionHash = await sha256(token);
   const expiresAt = toIsoAfterSeconds(maxAge);
+  let result: D1Result;
   try {
-    await db
+    result = await db
       .prepare(
         `INSERT INTO auth_sessions
-          (id, user_id, session_hash, expires_at, user_agent, client_ip_hash)
-         VALUES (?, ?, ?, ?, ?, ?)`
+          (id, user_id, session_hash, expires_at, user_agent, client_ip_hash, auth_version)
+         SELECT ?, users.id, ?, ?, ?, ?, users.auth_version
+         FROM users
+         WHERE users.id = ?
+           AND users.auth_version = ?
+           AND users.suspended_at IS NULL`
       )
       .bind(
         sessionId,
-        userId,
         sessionHash,
         expiresAt,
         requestUserAgent(context),
-        await sha256(requestClientIp(context))
+        await sha256(requestClientIp(context)),
+        userId,
+        expectedAuthVersion
       )
       .run();
   } catch (error) {
@@ -4538,14 +5269,21 @@ const createSession = async (
     console.warn(
       "auth_sessions metadata columns are missing; run the latest D1 migrations."
     );
-    await db
+    result = await db
       .prepare(
         `INSERT INTO auth_sessions
-          (id, user_id, session_hash, expires_at)
-         VALUES (?, ?, ?, ?)`
+          (id, user_id, session_hash, expires_at, auth_version)
+         SELECT ?, users.id, ?, ?, users.auth_version
+         FROM users
+         WHERE users.id = ?
+           AND users.auth_version = ?
+           AND users.suspended_at IS NULL`
       )
-      .bind(sessionId, userId, sessionHash, expiresAt)
+      .bind(sessionId, sessionHash, expiresAt, userId, expectedAuthVersion)
       .run();
+  }
+  if ((result.meta.changes ?? 0) !== 1) {
+    throw new AuthStateChangedError();
   }
   return token;
 };
@@ -4581,6 +5319,9 @@ const getAccountSessions = async (
       `SELECT id, session_hash, user_agent, created_at, last_seen_at, expires_at
        FROM auth_sessions
        WHERE user_id = ?
+         AND auth_version = (
+           SELECT auth_version FROM users WHERE users.id = auth_sessions.user_id
+         )
          AND datetime(expires_at) > datetime('now')
        ORDER BY datetime(last_seen_at) DESC, datetime(created_at) DESC`
     )
@@ -4590,7 +5331,7 @@ const getAccountSessions = async (
   return rows.results.map((row) => accountSessionFromRow(row, activeSessionHash));
 };
 
-const getCurrentUser = async (db: D1Database | undefined, request: Request) => {
+export const getCurrentUser = async (db: D1Database | undefined, request: Request) => {
   if (!db) {
     return undefined;
   }
@@ -4609,6 +5350,7 @@ const getCurrentUser = async (db: D1Database | undefined, request: Request) => {
         users.username,
         users.display_name,
         users.password_hash,
+        users.auth_version,
         users.role,
         users.email_verified_at,
         users.date_of_birth,
@@ -4619,15 +5361,18 @@ const getCurrentUser = async (db: D1Database | undefined, request: Request) => {
         users.suspended_reason,
         ${userStorageSelectSql("users")},
         users.created_at,
-        users.updated_at
+        users.updated_at,
+        CAST(strftime('%s', auth_sessions.last_seen_at) AS INTEGER)
+          AS session_last_seen_epoch
        FROM auth_sessions
        JOIN users ON users.id = auth_sessions.user_id
        WHERE auth_sessions.session_hash = ?
+         AND auth_sessions.auth_version = users.auth_version
          AND datetime(auth_sessions.expires_at) > datetime('now')
        LIMIT 1`
     )
     .bind(tokenHash)
-    .first<UserRow>();
+    .first<UserRow & { session_last_seen_epoch: number | null }>();
 
   if (!row) {
     return undefined;
@@ -4636,20 +5381,35 @@ const getCurrentUser = async (db: D1Database | undefined, request: Request) => {
     return undefined;
   }
 
-  await db
-    .prepare("UPDATE auth_sessions SET last_seen_at = CURRENT_TIMESTAMP WHERE session_hash = ?")
-    .bind(tokenHash)
-    .run();
+  const lastSeenEpoch = row.session_last_seen_epoch;
+  const sessionIsStale =
+    typeof lastSeenEpoch !== "number" ||
+    !Number.isFinite(lastSeenEpoch) ||
+    Math.floor(Date.now() / 1000) - lastSeenEpoch >= sessionTouchIntervalSeconds;
+  if (sessionIsStale) {
+    await db
+      .prepare(
+        `UPDATE auth_sessions
+         SET last_seen_at = CURRENT_TIMESTAMP
+         WHERE session_hash = ?
+           AND auth_version = (
+             SELECT auth_version FROM users WHERE users.id = auth_sessions.user_id
+           )
+           AND datetime(last_seen_at) <= datetime('now', '-10 minutes')`
+      )
+      .bind(tokenHash)
+      .run();
+  }
 
   return currentUserFromRow(row);
 };
 
-const parseJson = async <T>(context: AppContext, schema: z.ZodType<T>) => {
+export const parseJson = async <T>(context: AppContext, schema: z.ZodType<T>) => {
   const body = await context.req.json().catch(() => undefined);
   return schema.safeParse(body);
 };
 
-const authUnavailable = (context: AppContext) =>
+export const authUnavailable = (context: AppContext) =>
   context.json({ message: "D1 database is required for accounts." }, 503);
 
 const isUniqueConstraintError = (error: unknown) =>
@@ -4664,7 +5424,7 @@ const isMissingColumnError = (error: unknown, columnNames: string[]) =>
     )
   );
 
-const isMissingTableError = (error: unknown, tableNames: string[]) =>
+export const isMissingTableError = (error: unknown, tableNames: string[]) =>
   error instanceof Error &&
   tableNames.some((tableName) =>
     new RegExp(`no such table: .*\\b${tableName}\\b`, "i").test(error.message)
@@ -4742,6 +5502,9 @@ const shouldSendNewLocationNotice = async (db: D1Database, context: AppContext, 
            SUM(CASE WHEN client_ip_hash = ? THEN 1 ELSE 0 END) AS matching_count
          FROM auth_sessions
          WHERE user_id = ?
+           AND auth_version = (
+             SELECT auth_version FROM users WHERE users.id = auth_sessions.user_id
+           )
            AND client_ip_hash <> ''
            AND datetime(expires_at) > datetime('now')`
       )
@@ -4820,11 +5583,11 @@ const sendMfaEmail = async (env: Bindings, user: AuthUser, code: string) =>
   sendAccountEmail(
     env,
     user.email,
-    `${env.PUBLIC_APP_NAME}: sign-in code`,
+    `${publicAppName(env)}: sign-in code`,
     [
       `Hi ${user.displayName},`,
       "",
-      `Your ${env.PUBLIC_APP_NAME} sign-in code is: ${code}`,
+      `Your ${publicAppName(env)} sign-in code is: ${code}`,
       "",
       "This code expires in 10 minutes.",
       "",
@@ -4832,6 +5595,63 @@ const sendMfaEmail = async (env: Bindings, user: AuthUser, code: string) =>
     ],
     "sign-in code"
   );
+
+const consumeMfaChallenge = async (
+  db: D1Database,
+  challengeId: string,
+  userId: string
+) => {
+  const result = await db
+    .prepare(
+      `UPDATE auth_mfa_challenges
+       SET consumed_at = CURRENT_TIMESTAMP
+       WHERE id = ?
+         AND user_id = ?
+         AND consumed_at IS NULL`
+    )
+    .bind(challengeId, userId)
+    .run();
+  return (result.meta.changes ?? 0) > 0;
+};
+
+const reserveMfaChallengeAttempt = async (
+  db: D1Database,
+  challenge: MfaChallengeRow,
+  tokenHash: string
+) => {
+  const result = await db
+    .prepare(
+      `UPDATE auth_mfa_challenges
+       SET attempt_count = attempt_count + 1,
+           last_attempt_at = CURRENT_TIMESTAMP
+       WHERE id = ?
+         AND user_id = ?
+         AND token_hash = ?
+         AND consumed_at IS NULL
+         AND datetime(expires_at) > datetime('now')
+         AND attempt_count < ?`
+    )
+    .bind(challenge.id, challenge.user_id, tokenHash, mfaChallengeMaxAttempts)
+    .run();
+  return (result.meta.changes ?? 0) > 0;
+};
+
+const consumeMfaChallengeIfExhausted = async (
+  db: D1Database,
+  challenge: MfaChallengeRow
+) => {
+  await db
+    .prepare(
+      `UPDATE auth_mfa_challenges
+       SET consumed_at = CURRENT_TIMESTAMP
+       WHERE id = ?
+         AND user_id = ?
+         AND consumed_at IS NULL
+         AND attempt_count >= ?`
+    )
+    .bind(challenge.id, challenge.user_id, mfaChallengeMaxAttempts)
+    .run();
+};
 
 const createMfaChallenge = async (
   db: D1Database,
@@ -4841,32 +5661,49 @@ const createMfaChallenge = async (
 ) => {
   const id = `mfa_${crypto.randomUUID().replaceAll("-", "")}`;
   const token = randomToken(32);
+  let emailCode: string | null = null;
   let emailCodeHash: string | null = null;
   let emailSentAt: string | null = null;
   if (methods.includes("email")) {
-    const code = generateNumericCode(6);
-    emailCodeHash = await sha256(`${id}:${code}`);
+    emailCode = generateNumericCode(6);
+    emailCodeHash = await sha256(`${id}:${emailCode}`);
     emailSentAt = new Date().toISOString();
-    await sendMfaEmail(context.env, authUserFromRow(user), code);
   }
 
-  await db
+  const inserted = await db
     .prepare(
       `INSERT INTO auth_mfa_challenges
-        (id, user_id, token_hash, email_code_hash, email_sent_at, client_ip_hash, user_agent, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        (id, user_id, auth_version, token_hash, email_code_hash, email_sent_at,
+         client_ip_hash, user_agent, expires_at)
+       SELECT ?, users.id, users.auth_version, ?, ?, ?, ?, ?, ?
+       FROM users
+       WHERE users.id = ?
+         AND users.auth_version = ?
+         AND users.suspended_at IS NULL`
     )
     .bind(
       id,
-      user.id,
       await sha256(token),
       emailCodeHash,
       emailSentAt,
       await currentClientIpHash(context),
       requestUserAgent(context),
-      toIsoAfterSeconds(mfaChallengeDurationSeconds)
+      toIsoAfterSeconds(mfaChallengeDurationSeconds),
+      user.id,
+      user.auth_version
     )
     .run();
+  if ((inserted.meta.changes ?? 0) !== 1) {
+    throw new AuthStateChangedError();
+  }
+  if (emailCode) {
+    try {
+      await sendMfaEmail(context.env, authUserFromRow(user), emailCode);
+    } catch (error) {
+      await consumeMfaChallenge(db, id, user.id);
+      throw error;
+    }
+  }
 
   return {
     mfaRequired: true,
@@ -4894,7 +5731,7 @@ const requireAdmin = async (context: AppContext) => {
   return { db: context.env.DB, user };
 };
 
-const requireStaff = async (context: AppContext) => {
+export const requireStaff = async (context: AppContext) => {
   if (!context.env.DB) {
     return { response: authUnavailable(context) };
   }
@@ -4909,7 +5746,7 @@ const requireStaff = async (context: AppContext) => {
   return { db: context.env.DB, user };
 };
 
-const createAdminAuditLog = async (
+export const createAdminAuditLog = async (
   db: D1Database,
   admin: AuthUser,
   params: {
@@ -4936,6 +5773,34 @@ const createAdminAuditLog = async (
       JSON.stringify(params.metadata ?? {})
     )
     .run();
+
+export const createCrossUserStaffAuditIntent = async (
+  db: D1Database,
+  actor: AuthUser,
+  ownerUserId: string | null,
+  params: {
+    action: string;
+    targetType: string;
+    targetId: string;
+    summary: string;
+    metadata?: Record<string, unknown>;
+  }
+) => {
+  if (!isStaffRole(actor.role) || actor.id === ownerUserId) {
+    return;
+  }
+  return createAdminAuditLog(db, actor, {
+    ...params,
+    action: `${params.action}.intent`,
+    summary: `Privileged intent: ${params.summary}`,
+    metadata: {
+      ...params.metadata,
+      ownerUserId,
+      actorRole: actor.role,
+      phase: "intent"
+    }
+  });
+};
 
 const parseRestrictedRegions = (value: string | undefined) =>
   new Set(
@@ -4982,7 +5847,7 @@ const isAdultDate = (dateOfBirth: string | null) => {
   return age >= 18;
 };
 
-const matureAccessFor = (
+export const matureAccessFor = (
   context: AppContext,
   user: CurrentUser | undefined
 ): MatureAccess => {
@@ -5018,7 +5883,7 @@ const matureAccessFor = (
 const filterMatureArtworks = (artworks: Artwork[], matureAccess: MatureAccess) =>
   matureAccess.allowed ? artworks : artworks.filter((artwork) => !artworkIsMature(artwork));
 
-const canViewProfileVisibility = (
+export const canViewProfileVisibility = (
   visibility: ProfileVisibility,
   ownerId: string,
   viewer: CurrentUser | undefined
@@ -5032,7 +5897,7 @@ const canViewProfileVisibility = (
   return visibility === "members" && Boolean(viewer);
 };
 
-const profileVisibilitySql = (userAlias: string) =>
+export const profileVisibilitySql = (userAlias: string) =>
   `(
     ${userAlias}.profile_visibility = 'public'
     OR (? IS NOT NULL AND ${userAlias}.profile_visibility = 'members')
@@ -5115,8 +5980,7 @@ const analyticsArtworkSelect = artworkSelect.replace(
 
 const withArtworkImages = async (
   db: D1Database,
-  artworks: Artwork[],
-  env?: Partial<ArtworkMediaEnv>
+  artworks: Artwork[]
 ) => {
   if (artworks.length === 0) {
     return artworks;
@@ -5145,7 +6009,7 @@ const withArtworkImages = async (
     const imagesByArtworkId = new Map<string, ArtworkImage[]>();
     for (const row of result.results) {
       const images = imagesByArtworkId.get(row.artwork_id) ?? [];
-      images.push(imageFromRow(row, env));
+      images.push(imageFromRow(row));
       imagesByArtworkId.set(row.artwork_id, images);
     }
     return artworks.map((artwork) => {
@@ -5170,28 +6034,32 @@ const withArtworkImages = async (
   }
 };
 
-const profileVisibilityBindValues = (viewer: CurrentUser | undefined) => [
+export const profileVisibilityBindValues = (viewer: CurrentUser | undefined) => [
   viewer?.id ?? null,
   viewer?.id ?? "",
   viewer?.role ?? "member"
 ] as const;
 
-const novelVisibleWhereSql = (
+export const novelVisibleWhereSql = (
   viewer: CurrentUser | undefined,
   options: { includeOwnDrafts?: boolean; followedOnly?: boolean; userId?: string } = {}
 ) => {
-  const clauses = ["novels.deleted_at IS NULL", profileVisibilitySql("creator_user")];
+  const clauses = [
+    "novels.deleted_at IS NULL",
+    "creator_user.suspended_at IS NULL",
+    profileVisibilitySql("creator_user")
+  ];
   const bindings: Array<string | number | null> = [...profileVisibilityBindValues(viewer)];
 
   if (options.includeOwnDrafts && viewer) {
     clauses.push(
-      `(COALESCE(novels.visibility, 'public') = 'public'
+      `(novels.visibility = 'public'
         OR novels.creator_id = ?
         OR ? IN ('admin', 'moderator'))`
     );
     bindings.push(viewer.id, viewer.role);
   } else {
-    clauses.push("COALESCE(novels.visibility, 'public') = 'public'");
+    clauses.push("novels.visibility = 'public'");
   }
 
   if (options.userId) {
@@ -5213,13 +6081,13 @@ const novelVisibleWhereSql = (
 
   if (options.includeOwnDrafts && viewer) {
     clauses.push(
-      `(COALESCE(novels.is_draft, 0) = 0
+      `(novels.is_draft = 0
         OR novels.creator_id = ?
         OR ? IN ('admin', 'moderator'))`
     );
     bindings.push(viewer.id, viewer.role);
   } else {
-    clauses.push("COALESCE(novels.is_draft, 0) = 0");
+    clauses.push("novels.is_draft = 0");
   }
 
   if (viewer) {
@@ -5237,7 +6105,7 @@ const novelVisibleWhereSql = (
   return { clauses, bindings };
 };
 
-const addNovelMatureAccessWhere = (
+export const addNovelMatureAccessWhere = (
   clauses: string[],
   bindings: Array<string | number | null>,
   matureAccess: MatureAccess,
@@ -5245,22 +6113,22 @@ const addNovelMatureAccessWhere = (
 ) => {
   if (!matureAccess.allowed || rating === "general") {
     clauses.push("novels.mature = 0");
-    clauses.push("COALESCE(novels.mature_rating, 'general') = 'general'");
+    clauses.push("novels.mature_rating = 'general'");
   } else if (rating !== "all") {
-    clauses.push("COALESCE(novels.mature_rating, 'general') = ?");
+    clauses.push("novels.mature_rating = ?");
     bindings.push(rating);
   }
 };
 
-const publicArtworkVisibilitySql = "COALESCE(artworks.visibility, 'public') = 'public'";
+const publicArtworkVisibilitySql = "artworks.visibility = 'public'";
 
 const ownerAwareArtworkVisibilitySql = () =>
-  `(COALESCE(artworks.visibility, 'public') = 'public'
+  `(artworks.visibility = 'public'
     OR artworks.creator_id = ?
     OR ? IN ('admin', 'moderator'))`;
 
 const directArtworkVisibilitySql = () =>
-  `(COALESCE(artworks.visibility, 'public') IN ('public', 'unlisted')
+  `(artworks.visibility IN ('public', 'unlisted')
     OR artworks.creator_id = ?
     OR ? IN ('admin', 'moderator'))`;
 
@@ -5282,7 +6150,8 @@ const galleryAccessWhere = (
 ) => {
   const clauses = [
     "artworks.hidden_at IS NULL",
-    "COALESCE(artworks.review_status, 'approved') = 'approved'",
+    "creator_user.suspended_at IS NULL",
+    "artworks.review_status = 'approved'",
     publicArtworkVisibilitySql,
     profileVisibilitySql("creator_user")
   ];
@@ -5314,9 +6183,9 @@ const galleryAccessWhere = (
 
   if (!matureAccess.allowed || rating === "general") {
     clauses.push("artworks.mature = 0");
-    clauses.push("COALESCE(artworks.mature_rating, 'general') = 'general'");
+    clauses.push("artworks.mature_rating = 'general'");
   } else if (rating !== "all") {
-    clauses.push("COALESCE(artworks.mature_rating, 'general') = ?");
+    clauses.push("artworks.mature_rating = ?");
     bindings.push(rating);
   }
 
@@ -5328,9 +6197,11 @@ const getD1Artworks = async (db: D1Database, viewer?: CurrentUser) => {
     .prepare(
       `${artworkSelect}
        WHERE artworks.hidden_at IS NULL
+         AND creator_user.suspended_at IS NULL
+         AND artworks.review_status = 'approved'
          AND ${publicArtworkVisibilitySql}
          AND ${profileVisibilitySql("creator_user")}
-       ORDER BY datetime(artworks.created_at) DESC`
+       ORDER BY artworks.created_at DESC`
     )
     .bind(...profileVisibilityBindValues(viewer))
     .all<ArtworkRow>();
@@ -5402,7 +6273,7 @@ const withViewerLikes = async (
   }
 };
 
-const withViewerCreatorFollowing = async (
+export const withViewerCreatorFollowing = async (
   db: D1Database,
   viewerId: string | undefined,
   creators: Creator[]
@@ -5481,7 +6352,7 @@ const engagementRateForNovel = (novel: Novel) =>
       1000
   ) / 10;
 
-const analyticsNovelItemsFromRows = async (
+export const analyticsNovelItemsFromRows = async (
   db: D1Database,
   viewer: CurrentUser,
   rows: CreatorNovelAnalyticsRow[]
@@ -5502,7 +6373,7 @@ const analyticsNovelItemsFromRows = async (
   }));
 };
 
-const lastUtcDateKeys = (days: number) => {
+export const lastUtcDateKeys = (days: number) => {
   const start = new Date();
   start.setUTCHours(0, 0, 0, 0);
   start.setUTCDate(start.getUTCDate() - (days - 1));
@@ -5513,10 +6384,10 @@ const lastUtcDateKeys = (days: number) => {
   });
 };
 
-const dailyCountMap = (rows: DailyAnalyticsRow[]) =>
+export const dailyCountMap = (rows: DailyAnalyticsRow[]) =>
   new Map(rows.map((row) => [row.day, Number(row.count ?? 0)]));
 
-const viewerFollowsCreator = async (
+export const viewerFollowsCreator = async (
   db: D1Database,
   viewerId: string | undefined,
   creatorId: string
@@ -5537,7 +6408,7 @@ const viewerFollowsCreator = async (
   return Boolean(row);
 };
 
-const viewerBlocksUser = async (
+export const viewerBlocksUser = async (
   db: D1Database,
   viewerId: string | undefined,
   userId: string
@@ -5558,7 +6429,7 @@ const viewerBlocksUser = async (
   return Boolean(row);
 };
 
-const userBlockedPair = async (db: D1Database, leftUserId: string, rightUserId: string) => {
+export const userBlockedPair = async (db: D1Database, leftUserId: string, rightUserId: string) => {
   if (leftUserId === rightUserId) {
     return false;
   }
@@ -5608,7 +6479,8 @@ const getD1Creators = async (db: D1Database, viewer?: CurrentUser) => {
         creators.following
       FROM creators
       JOIN users AS creator_user ON creator_user.id = creators.id
-      WHERE ${profileVisibilitySql("creator_user")}
+      WHERE creator_user.suspended_at IS NULL
+        AND ${profileVisibilitySql("creator_user")}
       ORDER BY follower_count DESC`
     )
     .bind(...profileVisibilityBindValues(viewer))
@@ -5664,11 +6536,24 @@ const maybeGetD1Gallery = async (db: D1Database | undefined, viewer?: CurrentUse
   }
 };
 
-const emptyLatestGalleryPage = async (db: D1Database, viewer: CurrentUser | undefined) => {
+const emptyLatestGalleryPage = async (
+  db: D1Database,
+  viewer: CurrentUser | undefined,
+  metadataIncluded: boolean
+) => {
+  if (!metadataIncluded) {
+    return {
+      artworks: [],
+      metadataIncluded: false as const,
+      nextCursor: null,
+      source: "d1" as const
+    };
+  }
   const rawCreators = await getD1Creators(db, viewer);
   const hiddenUserIds = await hiddenUserIdsForViewer(db, viewer?.id);
   return {
     artworks: [],
+    metadataIncluded: true as const,
     creators: rawCreators.filter((creator) => !hiddenUserIds.has(creator.id)),
     tags: [],
     nextCursor: null,
@@ -5682,12 +6567,12 @@ const risingScoreSql =
 
 const sortedGalleryOrderSql = (sort: KeysetGallerySort) => {
   if (sort === "popular") {
-    return "artworks.like_count DESC, datetime(artworks.created_at) DESC, artworks.id DESC";
+    return "artworks.like_count DESC, artworks.created_at DESC, artworks.id DESC";
   }
   if (sort === "rising") {
-    return `${risingScoreSql} DESC, datetime(artworks.created_at) DESC, artworks.id DESC`;
+    return `${risingScoreSql} DESC, artworks.created_at DESC, artworks.id DESC`;
   }
-  return "datetime(artworks.created_at) DESC, artworks.id DESC";
+  return "artworks.created_at DESC, artworks.id DESC";
 };
 
 const appendGalleryCursorWhere = (
@@ -5702,9 +6587,9 @@ const appendGalleryCursorWhere = (
         OR (
           artworks.like_count = ?
           AND (
-            datetime(artworks.created_at) < datetime(?)
+            artworks.created_at < ?
             OR (
-              datetime(artworks.created_at) = datetime(?)
+              artworks.created_at = ?
               AND artworks.id < ?
             )
           )
@@ -5719,9 +6604,9 @@ const appendGalleryCursorWhere = (
         OR (
           ${risingScoreSql} = ?
           AND (
-            datetime(artworks.created_at) < datetime(?)
+            artworks.created_at < ?
             OR (
-              datetime(artworks.created_at) = datetime(?)
+              artworks.created_at = ?
               AND artworks.id < ?
             )
           )
@@ -5731,9 +6616,9 @@ const appendGalleryCursorWhere = (
     return;
   }
   clauses.push(
-    `(datetime(artworks.created_at) < datetime(?)
+    `(artworks.created_at < ?
       OR (
-        datetime(artworks.created_at) = datetime(?)
+        artworks.created_at = ?
         AND artworks.id < ?
       ))`
   );
@@ -5749,22 +6634,24 @@ const getSortedGalleryPage = async (
   search: string,
   tag: string,
   limit: number,
-  cursor: GalleryCursor | undefined
+  cursor: GalleryCursor | undefined,
+  includeMetadata = cursor === undefined
 ) => {
+  const metadataIncluded = includeMetadata;
   if (!matureAccess.allowed && rating !== "all" && rating !== "general") {
-    return emptyLatestGalleryPage(db, viewer);
+    return emptyLatestGalleryPage(db, viewer, metadataIncluded);
   }
 
   const normalizedSearch = search.trim();
   const ftsQuery = ftsQueryFromSearch(normalizedSearch);
   if (normalizedSearch && !ftsQuery) {
-    return emptyLatestGalleryPage(db, viewer);
+    return emptyLatestGalleryPage(db, viewer, metadataIncluded);
   }
 
   const baseWhere = galleryAccessWhere(viewer, matureAccess, rating);
   if (sort === "following" || sort === "bookmarks" || sort === "subscriptions") {
     if (!viewer) {
-      return emptyLatestGalleryPage(db, viewer);
+      return emptyLatestGalleryPage(db, viewer, metadataIncluded);
     }
     if (sort === "following") {
       baseWhere.clauses.push(
@@ -5841,47 +6728,62 @@ const getSortedGalleryPage = async (
   const pageRows = pageResult.results.slice(0, limit);
   const hasMore = pageResult.results.length > limit;
 
-  const [totalRow, tagRows, rawCreators] = await Promise.all([
-    db
-      .prepare(
-        `SELECT COUNT(*) AS count
-         FROM artworks
-         JOIN creators ON creators.id = artworks.creator_id
-         JOIN users AS creator_user ON creator_user.id = artworks.creator_id
-         WHERE ${whereSql}`
-      )
-      .bind(...baseWhere.bindings)
-      .first<{ count: number }>(),
-    db
-      .prepare(
-        `SELECT artwork_tags.tag, COUNT(*) AS count
-         FROM artwork_tags
-         JOIN artworks ON artworks.id = artwork_tags.artwork_id
-         JOIN creators ON creators.id = artworks.creator_id
-         JOIN users AS creator_user ON creator_user.id = artworks.creator_id
-         WHERE ${whereSql}
-         GROUP BY artwork_tags.tag
-         ORDER BY count DESC, artwork_tags.tag
-         LIMIT 80`
-      )
-      .bind(...baseWhere.bindings)
-      .all<TagCountRow>(),
-    getD1Creators(db, viewer)
-  ]);
+  const metadataPromise = metadataIncluded
+    ? Promise.all([
+        db
+          .prepare(
+            `SELECT COUNT(*) AS count
+             FROM artworks
+             JOIN creators ON creators.id = artworks.creator_id
+             JOIN users AS creator_user ON creator_user.id = artworks.creator_id
+             WHERE ${whereSql}`
+          )
+          .bind(...baseWhere.bindings)
+          .first<{ count: number }>(),
+        db
+          .prepare(
+            `SELECT artwork_tags.tag, COUNT(*) AS count
+             FROM artwork_tags
+             JOIN artworks ON artworks.id = artwork_tags.artwork_id
+             JOIN creators ON creators.id = artworks.creator_id
+             JOIN users AS creator_user ON creator_user.id = artworks.creator_id
+             WHERE ${whereSql}
+             GROUP BY artwork_tags.tag
+             ORDER BY count DESC, artwork_tags.tag
+             LIMIT 80`
+          )
+          .bind(...baseWhere.bindings)
+          .all<TagCountRow>(),
+        getD1Creators(db, viewer)
+      ])
+    : undefined;
 
   const artworksWithImages = await withArtworkImages(db, pageRows.map((row) => artworkFromRow(row)));
   const followedArtworks = await withViewerArtworkFollowing(db, viewer?.id, artworksWithImages);
   const likedArtworks = await withViewerLikes(db, viewer?.id, followedArtworks);
   const artworks = await withViewerBookmarks(db, viewer?.id, likedArtworks);
+  const lastArtwork = artworks.at(-1);
+  const nextCursor = hasMore && lastArtwork ? encodeGalleryCursor(sort, lastArtwork) : null;
+
+  if (!metadataPromise) {
+    return {
+      artworks,
+      metadataIncluded: false as const,
+      nextCursor,
+      source: "d1" as const
+    };
+  }
+
+  const [totalRow, tagRows, rawCreators] = await metadataPromise;
   const hiddenUserIds = await hiddenUserIdsForViewer(db, viewer?.id);
   const creators = rawCreators.filter((creator) => !hiddenUserIds.has(creator.id));
-  const lastArtwork = artworks.at(-1);
 
   return {
     artworks,
+    metadataIncluded: true as const,
     creators,
     tags: tagRows.results.map((row) => ({ name: row.tag, count: row.count })),
-    nextCursor: hasMore && lastArtwork ? encodeGalleryCursor(sort, lastArtwork) : null,
+    nextCursor,
     totalCount: totalRow?.count ?? 0,
     source: (totalRow?.count ?? 0) > 0 ? "d1" as const : "empty" as const
   };
@@ -5983,52 +6885,19 @@ const getRelatedArtworksForArtwork = async (
   return withViewerBookmarks(db, viewer?.id, likedArtworks);
 };
 
-const novelSelect = `
-  SELECT
-    novels.id,
-    novels.creator_id,
-    novels.title,
-    novels.description,
-    novels.excerpt,
-    novels.body,
-    novels.cover_image_url,
-    novels.cover_color,
-    novels.tags_json,
-    novels.word_count,
-    novels.read_minutes,
-    novels.like_count,
-    novels.bookmark_count,
-    novels.view_count,
-    novels.series_id,
-    novels.chapter_number,
-    novels.content_format,
-    novels.toc_json,
-    novels.created_at,
-    novels.updated_at,
-    novels.mature,
-    novels.mature_rating,
-    novels.visibility,
-    novels.is_draft,
-    novels.deleted_at,
-    creators.handle AS creator_handle,
-    creators.display_name AS creator_display_name,
-    creators.avatar_url AS creator_avatar_url,
-    creators.bio AS creator_bio,
-    creators.follower_count AS creator_follower_count,
-    creators.following AS creator_following,
-    creator_user.profile_visibility AS creator_profile_visibility
-  FROM novels
-  JOIN creators ON creators.id = novels.creator_id
-  JOIN users AS creator_user ON creator_user.id = novels.creator_id
-`;
-
-const novelSelectWith = (extraColumns: string) =>
-  novelSelect.replace(
+const selectWith = (selectSql: string, extraColumns: string) =>
+  selectSql.replace(
     "  FROM novels",
     `    ${extraColumns}\n  FROM novels`
   );
 
-const novelTagCounts = (novels: Novel[]) => {
+export const novelSelectWith = (extraColumns: string) =>
+  selectWith(novelSelect, extraColumns);
+
+export const novelSummarySelectWith = (extraColumns: string) =>
+  selectWith(novelSummarySelect, extraColumns);
+
+export const novelTagCounts = (novels: Novel[]) => {
   const counts = new Map<string, number>();
   for (const novel of novels) {
     for (const tag of novel.tags) {
@@ -6043,7 +6912,7 @@ const novelTagCounts = (novels: Novel[]) => {
 const parseIdList = (value: string | null | undefined) =>
   value ? value.split(",").map((item) => item.trim()).filter(Boolean) : [];
 
-const asNovelSortMode = (value: string | null | undefined): NovelSortMode => {
+export const asNovelSortMode = (value: string | null | undefined): NovelSortMode => {
   if (
     value === "most_liked" ||
     value === "most_bookmarked" ||
@@ -6057,21 +6926,21 @@ const asNovelSortMode = (value: string | null | undefined): NovelSortMode => {
 
 const novelSortOrderSql = (sort: NovelSortMode) => {
   if (sort === "most_liked") {
-    return "COALESCE(novels.like_count, 0) DESC, datetime(novels.created_at) DESC, novels.id DESC";
+    return "novels.like_count DESC, novels.created_at DESC, novels.id DESC";
   }
   if (sort === "most_bookmarked") {
-    return "COALESCE(novels.bookmark_count, 0) DESC, datetime(novels.created_at) DESC, novels.id DESC";
+    return "novels.bookmark_count DESC, novels.created_at DESC, novels.id DESC";
   }
   if (sort === "most_viewed") {
-    return "COALESCE(novels.view_count, 0) DESC, datetime(novels.created_at) DESC, novels.id DESC";
+    return "novels.view_count DESC, novels.created_at DESC, novels.id DESC";
   }
   if (sort === "word_count") {
-    return "COALESCE(novels.word_count, 0) DESC, datetime(novels.created_at) DESC, novels.id DESC";
+    return "novels.word_count DESC, novels.created_at DESC, novels.id DESC";
   }
-  return "datetime(novels.created_at) DESC, novels.id DESC";
+  return "novels.created_at DESC, novels.id DESC";
 };
 
-const novelSeriesFromRow = (row: NovelSeriesRow): NovelSeries => ({
+export const novelSeriesFromRow = (row: NovelSeriesRow): NovelSeries => ({
   id: row.id,
   userId: row.user_id,
   title: row.title,
@@ -6094,7 +6963,7 @@ const readingListFromRow = (row: ReadingListRow): ReadingList => ({
   updatedAt: row.updated_at
 });
 
-const filterNovels = (
+export const filterNovels = (
   novels: Novel[],
   matureAccess: MatureAccess,
   search: string,
@@ -6147,7 +7016,7 @@ const filterNovels = (
     });
 };
 
-const withViewerNovelInteractions = async (
+export const withViewerNovelInteractions = async (
   db: D1Database,
   viewerId: string | undefined,
   novels: Novel[]
@@ -6221,7 +7090,7 @@ const getNovelComments = async (
   );
 };
 
-const getD1Novels = async (
+export const getD1Novels = async (
   db: D1Database,
   viewer: CurrentUser | undefined,
   matureAccess: MatureAccess,
@@ -6231,19 +7100,24 @@ const getD1Novels = async (
   limit: number,
   sort: NovelSortMode = "newest"
 ) => {
+  if (!matureAccess.allowed && rating !== "all" && rating !== "general") {
+    return [];
+  }
+
   const clauses = [
     "novels.deleted_at IS NULL",
-    "COALESCE(novels.is_draft, 0) = 0",
-    "COALESCE(novels.visibility, 'public') = 'public'",
+    "novels.is_draft = 0",
+    "novels.visibility = 'public'",
+    "creator_user.suspended_at IS NULL",
     profileVisibilitySql("creator_user")
   ];
   const bindings: Array<string | number | null> = [...profileVisibilityBindValues(viewer)];
 
   if (!matureAccess.allowed || rating === "general") {
-    clauses.push("COALESCE(novels.mature, 0) = 0");
-    clauses.push("COALESCE(novels.mature_rating, 'general') = 'general'");
+    clauses.push("novels.mature = 0");
+    clauses.push("novels.mature_rating = 'general'");
   } else if (rating !== "all") {
-    clauses.push("COALESCE(novels.mature_rating, 'general') = ?");
+    clauses.push("novels.mature_rating = ?");
     bindings.push(rating);
   }
 
@@ -6259,27 +7133,53 @@ const getD1Novels = async (
     bindings.push(viewer.id, viewer.id);
   }
 
+  const normalizedSearch = search.trim().toLowerCase();
+  if (normalizedSearch) {
+    const pattern = `%${escapeSqlLike(normalizedSearch)}%`;
+    clauses.push(
+      `(lower(novels.title) LIKE ? ESCAPE '\\'
+        OR lower(novels.description) LIKE ? ESCAPE '\\'
+        OR lower(novels.excerpt) LIKE ? ESCAPE '\\'
+        OR lower(creators.handle) LIKE ? ESCAPE '\\'
+        OR lower(creators.display_name) LIKE ? ESCAPE '\\'
+        OR EXISTS (
+          SELECT 1
+          FROM novel_tags
+          WHERE novel_tags.novel_id = novels.id
+            AND lower(novel_tags.tag) LIKE ? ESCAPE '\\'
+        ))`
+    );
+    bindings.push(pattern, pattern, pattern, pattern, pattern, pattern);
+  }
+
+  if (tag.trim()) {
+    clauses.push(
+      `EXISTS (
+        SELECT 1 FROM novel_tags
+        WHERE novel_tags.novel_id = novels.id
+          AND novel_tags.tag = ?
+      )`
+    );
+    bindings.push(normalizeTagName(tag));
+  }
+
   const result = await db
     .prepare(
-      `${novelSelect}
+      `${novelSummarySelect}
        WHERE ${clauses.join("\n         AND ")}
        ORDER BY ${novelSortOrderSql(sort)}
        LIMIT ?`
     )
-    .bind(...bindings, 120)
+    .bind(...bindings, Math.min(Math.max(limit, 1), 60))
     .all<NovelRow>();
-  const filtered = filterNovels(
-    result.results.map((row) => novelFromRow(row, viewer)),
-    matureAccess,
-    search,
-    tag,
-    rating,
-    sort
+  return withViewerNovelInteractions(
+    db,
+    viewer?.id,
+    result.results.map((row) => novelFromRow(row, viewer))
   );
-  return withViewerNovelInteractions(db, viewer?.id, filtered.slice(0, limit));
 };
 
-const getD1NovelCreators = async (
+export const getD1NovelCreators = async (
   db: D1Database,
   viewer: CurrentUser | undefined,
   matureAccess: MatureAccess,
@@ -6368,7 +7268,7 @@ const getD1NovelCreators = async (
   return withViewerCreatorFollowing(db, viewer?.id, creators);
 };
 
-const getNovelFeedFromD1 = async (
+export const getNovelFeedFromD1 = async (
   db: D1Database,
   viewer: CurrentUser | undefined,
   matureAccess: MatureAccess,
@@ -6378,26 +7278,24 @@ const getNovelFeedFromD1 = async (
   if (!viewer) {
     return [];
   }
+  addNovelMatureAccessWhere(clauses, bindings, matureAccess);
   const result = await db
     .prepare(
-      `${novelSelect}
+      `${novelSummarySelect}
        WHERE ${clauses.join("\n         AND ")}
-       ORDER BY datetime(novels.created_at) DESC, novels.id DESC
+       ORDER BY novels.created_at DESC, novels.id DESC
        LIMIT ?`
     )
-    .bind(...bindings, Math.min(Math.max(limit, 1), 120))
+    .bind(...bindings, Math.min(Math.max(limit, 1), 60))
     .all<NovelRow>();
-  const filtered = filterNovels(
-    result.results.map((row) => novelFromRow(row, viewer)),
-    matureAccess,
-    "",
-    "",
-    "all"
-  ).slice(0, limit);
-  return withViewerNovelInteractions(db, viewer?.id, filtered);
+  return withViewerNovelInteractions(
+    db,
+    viewer.id,
+    result.results.map((row) => novelFromRow(row, viewer))
+  );
 };
 
-const getUserNovelsFromD1 = async (
+export const getUserNovelsFromD1 = async (
   db: D1Database,
   userId: string,
   viewer: CurrentUser | undefined,
@@ -6408,26 +7306,24 @@ const getUserNovelsFromD1 = async (
     includeOwnDrafts: true,
     userId
   });
+  addNovelMatureAccessWhere(clauses, bindings, matureAccess);
   const result = await db
     .prepare(
-      `${novelSelect}
+      `${novelSummarySelect}
        WHERE ${clauses.join("\n         AND ")}
-       ORDER BY datetime(novels.created_at) DESC, novels.id DESC
+       ORDER BY novels.created_at DESC, novels.id DESC
        LIMIT ?`
     )
-    .bind(...bindings, Math.min(Math.max(limit, 1), 120))
+    .bind(...bindings, Math.min(Math.max(limit, 1), 60))
     .all<NovelRow>();
-  const filtered = filterNovels(
-    result.results.map((row) => novelFromRow(row, viewer)),
-    matureAccess,
-    "",
-    "",
-    "all"
-  ).slice(0, limit);
-  return withViewerNovelInteractions(db, viewer?.id, filtered);
+  return withViewerNovelInteractions(
+    db,
+    viewer?.id,
+    result.results.map((row) => novelFromRow(row, viewer))
+  );
 };
 
-const getNovelFromD1 = async (
+export const getNovelFromD1 = async (
   db: D1Database,
   id: string,
   viewer: CurrentUser | undefined,
@@ -6449,6 +7345,7 @@ const getNovelFromD1 = async (
            OR ? IN ('admin', 'moderator')
          )
          AND novels.deleted_at IS NULL
+         AND creator_user.suspended_at IS NULL
          AND ${profileVisibilitySql("creator_user")}
        LIMIT 1`
     )
@@ -6473,33 +7370,30 @@ const getNovelFromD1 = async (
     return undefined;
   }
 
-  if (recordView) {
-    await db
-      .prepare("UPDATE novels SET view_count = COALESCE(view_count, 0) + 1 WHERE id = ?")
-      .bind(id)
-      .run()
-      .catch((error: unknown) => {
+  const viewRecorded = recordView
+    ? await recordNovelView(db, id, viewer, novel.creator.id).catch((error: unknown) => {
         console.warn("Unable to record novel view", error);
-      });
-  }
+        return false;
+      })
+    : false;
 
   return {
     novel: (
       await withViewerNovelInteractions(db, viewer?.id, [
         {
           ...novel,
-          viewCount: recordView ? novel.viewCount + 1 : novel.viewCount
+          viewCount: viewRecorded ? novel.viewCount + 1 : novel.viewCount
         }
       ])
     )[0],
     comments: await getNovelComments(db, id, viewer, novel.creator.id)
-	  };
-	};
+  };
+};
 
 const novelRankingScore = (novel: Novel) =>
   novel.likeCount * 8 + novel.bookmarkCount * 5 + novel.viewCount;
 
-const getNovelRankingItems = async (
+export const getNovelRankingItems = async (
   db: D1Database,
   viewer: CurrentUser | undefined,
   matureAccess: MatureAccess,
@@ -6509,32 +7403,30 @@ const getNovelRankingItems = async (
   const windowDays = period === "daily" ? 1 : 7;
   const since = new Date(Date.now() - windowDays * 24 * 60 * 60 * 1000).toISOString();
   const { clauses, bindings } = novelVisibleWhereSql(viewer);
-  clauses.push("datetime(novels.created_at) >= datetime(?)");
+  clauses.push("novels.created_at >= ?");
   bindings.push(since);
+  addNovelMatureAccessWhere(clauses, bindings, matureAccess);
   const result = await db
     .prepare(
-      `${novelSelect}
+      `${novelSummarySelect}
        WHERE ${clauses.join("\n         AND ")}
        ORDER BY
-         (COALESCE(novels.like_count, 0) * 8 + COALESCE(novels.bookmark_count, 0) * 5 + COALESCE(novels.view_count, 0)) DESC,
-         datetime(novels.created_at) DESC,
+         (novels.like_count * 8 + novels.bookmark_count * 5 + novels.view_count) DESC,
+         novels.created_at DESC,
          novels.id DESC
        LIMIT ?`
     )
     .bind(...bindings, Math.min(Math.max(limit, 1), 120))
     .all<NovelRow>();
-  const novels = filterNovels(
-    result.results.map((row) => novelFromRow(row, viewer)),
-    matureAccess,
-    "",
-    "",
-    matureAccess.allowed ? "all" : "general"
+  const hydrated = await withViewerNovelInteractions(
+    db,
+    viewer?.id,
+    result.results.map((row) => novelFromRow(row, viewer))
   );
-  const hydrated = await withViewerNovelInteractions(db, viewer?.id, novels.slice(0, limit));
   return hydrated.map((novel) => ({ novel, score: novelRankingScore(novel) }));
 };
 
-const readingProgressFromRow = (row: ReadingProgressRow, novel: Novel) => ({
+export const readingProgressFromRow = (row: ReadingProgressRow, novel: Novel) => ({
   novelId: row.novel_id,
   lastPosition: row.last_position,
   scrollPercent: row.scroll_percent,
@@ -6543,7 +7435,7 @@ const readingProgressFromRow = (row: ReadingProgressRow, novel: Novel) => ({
 });
 
 const textDecoderUtf8 = new TextDecoder("utf-8", { fatal: false });
-const sanitizeExportFilename = (value: string) =>
+export const sanitizeExportFilename = (value: string) =>
   value
     .trim()
     .toLowerCase()
@@ -6817,7 +7709,7 @@ const novelPdfExport = (novel: Novel) => {
   return pdf;
 };
 
-const novelExportBody = (novel: Novel, format: NovelExportFormat) => {
+export const novelExportBody = (novel: Novel, format: NovelExportFormat) => {
   if (format === "epub") {
     return {
       body: novelEpubExport(novel),
@@ -6839,7 +7731,7 @@ const novelExportBody = (novel: Novel, format: NovelExportFormat) => {
   };
 };
 
-const importedNovelTitle = (fileName: string, fallback = "Imported novel") => {
+export const importedNovelTitle = (fileName: string, fallback = "Imported novel") => {
   const baseName = fileName.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim();
   return baseName ? baseName.slice(0, 160) : fallback;
 };
@@ -6857,8 +7749,13 @@ type ZipEntry = {
   name: string;
   method: number;
   compressedSize: number;
+  uncompressedSize: number;
   localOffset: number;
 };
+
+const epubEntryMaxUncompressedBytes = 4 * 1024 * 1024;
+const epubAggregateMaxUncompressedBytes = 8 * 1024 * 1024;
+const epubExpandedContentError = "EPUB expanded content is too large to import.";
 
 const readZipEntries = (bytes: Uint8Array) => {
   const minimumEndOffset = Math.max(0, bytes.length - 65557);
@@ -6881,44 +7778,97 @@ const readZipEntries = (bytes: Uint8Array) => {
     }
     const method = zipUint16(bytes, offset + 10);
     const compressedSize = zipUint32(bytes, offset + 20);
+    const uncompressedSize = zipUint32(bytes, offset + 24);
     const nameLength = zipUint16(bytes, offset + 28);
     const extraLength = zipUint16(bytes, offset + 30);
     const commentLength = zipUint16(bytes, offset + 32);
     const localOffset = zipUint32(bytes, offset + 42);
     const nameStart = offset + 46;
+    const nextOffset = nameStart + nameLength + extraLength + commentLength;
+    if (nextOffset > bytes.length) {
+      throw new Error("EPUB archive is invalid.");
+    }
+    if (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff) {
+      throw new Error("ZIP64 EPUB entries are not supported.");
+    }
     const name = textDecoderUtf8.decode(bytes.slice(nameStart, nameStart + nameLength));
-    entries.push({ name, method, compressedSize, localOffset });
-    offset = nameStart + nameLength + extraLength + commentLength;
+    entries.push({ name, method, compressedSize, uncompressedSize, localOffset });
+    offset = nextOffset;
   }
   return entries;
 };
 
-const inflateZipEntry = async (compressed: Uint8Array) => {
+const inflateZipEntry = async (compressed: Uint8Array, maxOutputBytes: number) => {
   if (!("DecompressionStream" in globalThis)) {
     throw new Error("This EPUB uses compressed entries that this runtime cannot import.");
   }
   const stream = new Blob([toArrayBuffer(compressed)]).stream().pipeThrough(
     new DecompressionStream("deflate-raw" as CompressionFormat)
   );
-  return new Uint8Array(await new Response(stream).arrayBuffer());
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let outputBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      outputBytes += value.byteLength;
+      if (outputBytes > maxOutputBytes) {
+        await reader.cancel(epubExpandedContentError).catch(() => undefined);
+        throw new Error(epubExpandedContentError);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return concatBytes(...chunks);
 };
 
-const readZipEntryData = async (bytes: Uint8Array, entry: ZipEntry) => {
+const readZipEntryData = async (
+  bytes: Uint8Array,
+  entry: ZipEntry,
+  maxOutputBytes: number
+) => {
   const offset = entry.localOffset;
-  if (zipUint32(bytes, offset) !== 0x04034b50) {
+  if (offset + 30 > bytes.length || zipUint32(bytes, offset) !== 0x04034b50) {
     throw new Error("EPUB archive is invalid.");
   }
+  const localMethod = zipUint16(bytes, offset + 8);
   const nameLength = zipUint16(bytes, offset + 26);
   const extraLength = zipUint16(bytes, offset + 28);
   const dataStart = offset + 30 + nameLength + extraLength;
+  const dataEnd = dataStart + entry.compressedSize;
+  if (
+    localMethod !== entry.method ||
+    dataStart > bytes.length ||
+    dataEnd > bytes.length ||
+    entry.uncompressedSize > maxOutputBytes
+  ) {
+    throw new Error(
+      entry.uncompressedSize > maxOutputBytes
+        ? epubExpandedContentError
+        : "EPUB archive is invalid."
+    );
+  }
+  if (entry.method === 0 && entry.compressedSize !== entry.uncompressedSize) {
+    throw new Error("EPUB archive is invalid.");
+  }
   const compressed = bytes.slice(dataStart, dataStart + entry.compressedSize);
+  let output: Uint8Array;
   if (entry.method === 0) {
-    return compressed;
+    output = compressed;
+  } else if (entry.method === 8) {
+    output = await inflateZipEntry(compressed, maxOutputBytes);
+  } else {
+    throw new Error("This EPUB compression method is not supported.");
   }
-  if (entry.method === 8) {
-    return inflateZipEntry(compressed);
+  if (output.byteLength !== entry.uncompressedSize) {
+    throw new Error("EPUB archive is invalid.");
   }
-  throw new Error("This EPUB compression method is not supported.");
+  return output;
 };
 
 const htmlToNovelText = (html: string) =>
@@ -6945,9 +7895,27 @@ const textFromEpubBytes = async (bytes: Uint8Array) => {
     .filter((entry) => !/(^|\/)(nav|toc)\.(xhtml|html|htm)$/i.test(entry.name))
     .sort((left, right) => left.name.localeCompare(right.name))
     .slice(0, 80);
-  const parts: string[] = [];
+  let declaredBytes = 0;
   for (const entry of contentEntries) {
-    const html = textDecoderUtf8.decode(await readZipEntryData(bytes, entry));
+    if (entry.uncompressedSize > epubEntryMaxUncompressedBytes) {
+      throw new Error(epubExpandedContentError);
+    }
+    declaredBytes += entry.uncompressedSize;
+    if (declaredBytes > epubAggregateMaxUncompressedBytes) {
+      throw new Error(epubExpandedContentError);
+    }
+  }
+  const parts: string[] = [];
+  let expandedBytes = 0;
+  for (const entry of contentEntries) {
+    const remainingBytes = epubAggregateMaxUncompressedBytes - expandedBytes;
+    const entryBytes = await readZipEntryData(
+      bytes,
+      entry,
+      Math.min(epubEntryMaxUncompressedBytes, remainingBytes)
+    );
+    expandedBytes += entryBytes.byteLength;
+    const html = textDecoderUtf8.decode(entryBytes);
     const bodyMatches = [...html.matchAll(/<body[^>]*>([\s\S]*?)<\/body>/gi)];
     const text = htmlToNovelText(bodyMatches.map((match) => match[1]).join("\n\n") || html);
     if (text) {
@@ -6957,8 +7925,8 @@ const textFromEpubBytes = async (bytes: Uint8Array) => {
   return parts.join("\n\n").trim();
 };
 
-const textFromImportedNovelFile = async (file: File) => {
-  if (file.size > 2_000_000) {
+export const textFromImportedNovelFile = async (file: File) => {
+  if (file.size > maxNovelImportBytes) {
     throw new Error("Novel import files must be 2 MB or smaller.");
   }
   const bytes = new Uint8Array(await file.arrayBuffer());
@@ -6969,33 +7937,79 @@ const textFromImportedNovelFile = async (file: File) => {
   return textDecoderUtf8.decode(bytes).trim();
 };
 
-const getReadingProgressList = async (
+export const getReadingProgressList = async (
   db: D1Database,
   user: CurrentUser,
   matureAccess: MatureAccess,
   limit: number
 ) => {
+  const clauses = [
+    "novels.deleted_at IS NULL",
+    `(COALESCE(novels.visibility, 'public') IN ('public', 'unlisted')
+      OR novels.creator_id = ?
+      OR ? IN ('admin', 'moderator'))`,
+    `(COALESCE(novels.is_draft, 0) = 0
+      OR novels.creator_id = ?
+      OR ? IN ('admin', 'moderator'))`,
+    profileVisibilitySql("creator_user"),
+    "reading_progress.user_id = ?",
+    `NOT EXISTS (
+      SELECT 1
+      FROM user_blocks
+      WHERE (blocker_user_id = ? AND blocked_user_id = novels.creator_id)
+         OR (blocker_user_id = novels.creator_id AND blocked_user_id = ?)
+    )`
+  ];
+  const bindings: Array<string | number | null> = [
+    user.id,
+    user.role,
+    user.id,
+    user.role,
+    ...profileVisibilityBindValues(user),
+    user.id,
+    user.id,
+    user.id
+  ];
+  addNovelMatureAccessWhere(clauses, bindings, matureAccess);
   const rows = await db
     .prepare(
-      `SELECT novel_id, last_position, scroll_percent, updated_at
-       FROM reading_progress
-       WHERE user_id = ?
-       ORDER BY datetime(updated_at) DESC
+      `${novelSummarySelectWith(
+        `, reading_progress.last_position AS progress_last_position,
+    reading_progress.scroll_percent AS progress_scroll_percent,
+    reading_progress.updated_at AS progress_updated_at`
+      )}
+       JOIN reading_progress ON reading_progress.novel_id = novels.id
+       WHERE ${clauses.join("\n         AND ")}
+       ORDER BY datetime(reading_progress.updated_at) DESC, novels.id DESC
        LIMIT ?`
     )
-    .bind(user.id, Math.min(Math.max(limit, 1), 40))
-    .all<ReadingProgressRow>();
-  const progress = [];
-  for (const row of rows.results) {
-    const detail = await getNovelFromD1(db, row.novel_id, user, matureAccess, false);
-    if (detail) {
-      progress.push(readingProgressFromRow(row, detail.novel));
-    }
-  }
-  return progress;
+    .bind(...bindings, Math.min(Math.max(limit, 1), 40))
+    .all<
+      NovelRow & {
+        progress_last_position: number;
+        progress_scroll_percent: number;
+        progress_updated_at: string;
+      }
+    >();
+  const novels = await withViewerNovelInteractions(
+    db,
+    user.id,
+    rows.results.map((row) => novelFromRow(row, user))
+  );
+  return rows.results.map((row, index) =>
+    readingProgressFromRow(
+      {
+        novel_id: row.id,
+        last_position: row.progress_last_position,
+        scroll_percent: row.progress_scroll_percent,
+        updated_at: row.progress_updated_at
+      },
+      novels[index]
+    )
+  );
 };
 
-const syncNovelPublishActivity = async (
+export const syncNovelPublishActivity = async (
   db: D1Database,
   novel: {
     id: string;
@@ -7010,7 +8024,7 @@ const syncNovelPublishActivity = async (
     await db
       .prepare(
         `INSERT INTO activity_events (id, actor_user_id, type, novel_id, message, created_at)
-         SELECT ?, ?, 'publish', ?, ?, CURRENT_TIMESTAMP
+         SELECT ?, ?, 'publish', ?, ?, ${d1IsoNowSql}
          WHERE NOT EXISTS (
            SELECT 1
            FROM activity_events
@@ -7035,7 +8049,7 @@ const syncNovelPublishActivity = async (
     .run();
 };
 
-const createNovelInD1 = async (
+export const createNovelInD1 = async (
   db: D1Database,
   user: CurrentUser,
   matureAccess: MatureAccess,
@@ -7119,7 +8133,7 @@ const createNovelInD1 = async (
   return { novel: detail.novel, isDraft };
 };
 
-const novelSeriesOwnerFromRow = (row: NovelSeriesRow): Creator => ({
+export const novelSeriesOwnerFromRow = (row: NovelSeriesRow): Creator => ({
   id: row.user_id,
   handle: row.user_handle,
   displayName: row.user_display_name,
@@ -7156,7 +8170,8 @@ const novelSeriesSummarySelect = `
     creators.bio AS user_bio,
     creators.follower_count AS user_follower_count,
     creators.following AS user_following,
-    users.profile_visibility AS user_profile_visibility
+    users.profile_visibility AS user_profile_visibility,
+    users.suspended_at AS user_suspended_at
   FROM novel_series
   JOIN users ON users.id = novel_series.user_id
   JOIN creators ON creators.id = novel_series.user_id
@@ -7182,14 +8197,15 @@ const readingListSummarySelect = `
     creators.bio AS user_bio,
     creators.follower_count AS user_follower_count,
     creators.following AS user_following,
-    users.profile_visibility AS user_profile_visibility
+    users.profile_visibility AS user_profile_visibility,
+    users.suspended_at AS user_suspended_at
   FROM reading_lists
   JOIN users ON users.id = reading_lists.user_id
   JOIN creators ON creators.id = reading_lists.user_id
   LEFT JOIN reading_list_novels ON reading_list_novels.reading_list_id = reading_lists.id
 `;
 
-const getUserNovelSeries = async (db: D1Database, userId: string) => {
+export const getUserNovelSeries = async (db: D1Database, userId: string) => {
   const rows = await db
     .prepare(
       `${novelSeriesSummarySelect}
@@ -7203,7 +8219,7 @@ const getUserNovelSeries = async (db: D1Database, userId: string) => {
   return rows.results.map(novelSeriesFromRow);
 };
 
-const getNovelSeriesSummaryById = async (db: D1Database, seriesId: string) =>
+export const getNovelSeriesSummaryById = async (db: D1Database, seriesId: string) =>
   db
     .prepare(
       `${novelSeriesSummarySelect}
@@ -7215,7 +8231,7 @@ const getNovelSeriesSummaryById = async (db: D1Database, seriesId: string) =>
     .bind(seriesId)
     .first<NovelSeriesRow>();
 
-const getNovelsForSeries = async (
+export const getNovelsForSeries = async (
   db: D1Database,
   seriesId: string,
   ownerId: string,
@@ -7226,23 +8242,21 @@ const getNovelsForSeries = async (
     includeOwnDrafts: true,
     userId: ownerId
   });
+  addNovelMatureAccessWhere(baseWhere.clauses, baseWhere.bindings, matureAccess);
   const rows = await db
     .prepare(
-      `${novelSelect}
+      `${novelSummarySelect}
        WHERE ${baseWhere.clauses.join("\n         AND ")}
          AND novels.series_id = ?
        ORDER BY COALESCE(novels.chapter_number, 999999), datetime(novels.created_at), novels.id`
     )
     .bind(...baseWhere.bindings, seriesId)
     .all<NovelRow>();
-  const novels = filterNovels(
-    rows.results.map((row) => novelFromRow(row, viewer)),
-    matureAccess,
-    "",
-    "",
-    "all"
+  return withViewerNovelInteractions(
+    db,
+    viewer?.id,
+    rows.results.map((row) => novelFromRow(row, viewer))
   );
-  return withViewerNovelInteractions(db, viewer?.id, novels);
 };
 
 const getUserReadingLists = async (db: D1Database, userId: string) => {
@@ -7271,6 +8285,81 @@ const getReadingListSummaryById = async (db: D1Database, readingListId: string) 
     .bind(readingListId)
     .first<ReadingListRow>();
 
+type ArtworkInteractionTarget = {
+  id: string;
+  creator_id: string;
+  title: string;
+  mature: number;
+  mature_rating: string | null;
+  visibility: string | null;
+  review_status: string | null;
+  profile_visibility: string;
+};
+
+const getArtworkInteractionTarget = async (
+  context: AppContext,
+  artworkId: string,
+  viewer: CurrentUser
+) => {
+  if (!context.env.DB) {
+    return undefined;
+  }
+  const artwork = await context.env.DB
+    .prepare(
+      `SELECT
+        artworks.id,
+        artworks.creator_id,
+        artworks.title,
+        artworks.mature,
+        artworks.mature_rating,
+        artworks.visibility,
+        artworks.review_status,
+        creator_user.profile_visibility
+       FROM artworks
+       JOIN users AS creator_user ON creator_user.id = artworks.creator_id
+       WHERE artworks.id = ?
+         AND artworks.hidden_at IS NULL
+         AND creator_user.suspended_at IS NULL
+       LIMIT 1`
+    )
+    .bind(artworkId)
+    .first<ArtworkInteractionTarget>();
+  if (!artwork) {
+    return undefined;
+  }
+  if (
+    asArtworkReviewStatus(artwork.review_status) !== "approved" &&
+    artwork.creator_id !== viewer.id &&
+    !isStaffRole(viewer.role)
+  ) {
+    return undefined;
+  }
+  if (
+    !canViewDirectArtworkVisibility(
+      asArtworkVisibility(artwork.visibility),
+      artwork.creator_id,
+      viewer
+    ) ||
+    !canViewProfileVisibility(
+      asProfileVisibility(artwork.profile_visibility),
+      artwork.creator_id,
+      viewer
+    )
+  ) {
+    return undefined;
+  }
+  if (await userBlockedPair(context.env.DB, viewer.id, artwork.creator_id)) {
+    return undefined;
+  }
+  if (
+    (Boolean(artwork.mature) || asMatureRating(artwork.mature_rating) !== "general") &&
+    !matureAccessFor(context, viewer).allowed
+  ) {
+    return undefined;
+  }
+  return artwork;
+};
+
 const getNovelsForReadingList = async (
   db: D1Database,
   readingListId: string,
@@ -7279,9 +8368,10 @@ const getNovelsForReadingList = async (
   matureAccess: MatureAccess
 ) => {
   const baseWhere = novelVisibleWhereSql(viewer, { includeOwnDrafts: viewer?.id === ownerId });
+  addNovelMatureAccessWhere(baseWhere.clauses, baseWhere.bindings, matureAccess);
   const rows = await db
     .prepare(
-      `${novelSelect}
+      `${novelSummarySelect}
        JOIN reading_list_novels ON reading_list_novels.novel_id = novels.id
        WHERE ${baseWhere.clauses.join("\n         AND ")}
          AND reading_list_novels.reading_list_id = ?
@@ -7289,14 +8379,11 @@ const getNovelsForReadingList = async (
     )
     .bind(...baseWhere.bindings, readingListId)
     .all<NovelRow>();
-  const novels = filterNovels(
-    rows.results.map((row) => novelFromRow(row, viewer)),
-    matureAccess,
-    "",
-    "",
-    "all"
+  return withViewerNovelInteractions(
+    db,
+    viewer?.id,
+    rows.results.map((row) => novelFromRow(row, viewer))
   );
-  return withViewerNovelInteractions(db, viewer?.id, novels);
 };
 
 const getArtworkFromD1 = async (
@@ -7310,6 +8397,7 @@ const getArtworkFromD1 = async (
       `${artworkSelect}
        WHERE artworks.id = ?
          AND (artworks.hidden_at IS NULL OR ? IN ('admin', 'moderator'))
+         AND creator_user.suspended_at IS NULL
          AND (
            COALESCE(artworks.review_status, 'approved') = 'approved'
            OR artworks.creator_id = ?
@@ -7367,7 +8455,7 @@ const getArtworkFromD1 = async (
   };
 };
 
-const profileFromRow = (
+export const profileFromRow = (
   row: ProfileUserRow,
   ownProfile: boolean
 ): UserProfileResponse["profile"] => ({
@@ -7414,7 +8502,7 @@ const getBlockedUsers = async (db: D1Database, userId: string) => {
   return result.results.map(blockedUserFromRow);
 };
 
-const getProfileUser = async (db: D1Database, username: string) =>
+export const getProfileUser = async (db: D1Database, username: string) =>
   db
     .prepare(
       `SELECT
@@ -7423,6 +8511,7 @@ const getProfileUser = async (db: D1Database, username: string) =>
         users.username,
         users.display_name,
         users.password_hash,
+        users.auth_version,
         users.role,
         users.email_verified_at,
         users.date_of_birth,
@@ -7456,6 +8545,7 @@ const getUserRowById = async (db: D1Database, id: string) =>
         username,
         display_name,
         password_hash,
+        auth_version,
         role,
         email_verified_at,
         date_of_birth,
@@ -7483,6 +8573,7 @@ const getUserRowByEmail = async (db: D1Database, email: string) =>
         username,
         display_name,
         password_hash,
+        auth_version,
         role,
         email_verified_at,
         date_of_birth,
@@ -7527,52 +8618,126 @@ const isDefaultAdminBootstrapPassword = async (
   }
 
   const secretHash = await defaultAdminBootstrapSecretHash(password);
-  let consumedHash: string | null = null;
-  try {
-    consumedHash = await getPlatformSetting(db, defaultAdminBootstrapConsumedSettingKey);
-  } catch (error) {
-    if (!isMissingTableError(error, ["platform_settings"])) {
-      throw error;
-    }
-    console.warn("platform_settings is missing; run the latest D1 migrations.");
-  }
-  return !consumedHash || !(await constantTimeStringEqual(consumedHash, secretHash));
+  const consumedHash = await getPlatformSetting(db, defaultAdminBootstrapConsumedSettingKey);
+  const consumedSecretHash = consumedHash?.split("$", 1)[0] ?? "";
+  return !consumedHash || !(await constantTimeStringEqual(consumedSecretHash, secretHash));
 };
 
-const consumeDefaultAdminBootstrapPassword = async (
+const defaultAdminBootstrapConsumptionStatement = async (
   db: D1Database,
-  password: string
+  env: Bindings,
+  userId: string
 ) => {
-  try {
-    await setPlatformSetting(
-      db,
-      defaultAdminBootstrapConsumedSettingKey,
-      await defaultAdminBootstrapSecretHash(password)
-    );
-  } catch (error) {
-    if (!isMissingTableError(error, ["platform_settings"])) {
-      throw error;
-    }
-    console.warn(
-      "platform_settings is missing; default admin bootstrap reuse protection was not recorded."
-    );
+  const password = env.ADMIN_BOOTSTRAP_PASSWORD;
+  if (userId !== defaultAdminUserId || !password) {
+    return undefined;
   }
+  return setPlatformSettingStatement(
+    db,
+    defaultAdminBootstrapConsumedSettingKey,
+    await defaultAdminBootstrapSecretHash(password)
+  );
 };
 
 const updateDefaultAdminBootstrapPassword = async (
   db: D1Database,
+  env: Bindings,
   userId: string,
-  password: string
+  password: string,
+  expectedAuthVersion: number
 ) => {
-  await db
-    .prepare("UPDATE users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
-    .bind(await hashPassword(password), userId)
-    .run();
-  try {
-    await consumeDefaultAdminBootstrapPassword(db, password);
-  } catch (error) {
-    console.warn("Unable to record default admin bootstrap password consumption", error);
+  const configuredPassword = env.ADMIN_BOOTSTRAP_PASSWORD;
+  if (
+    userId !== defaultAdminUserId ||
+    !configuredPassword ||
+    !(await constantTimeStringEqual(password, configuredPassword))
+  ) {
+    throw new Error("Default administrator bootstrap credential is unavailable");
   }
+  const secretHash = await defaultAdminBootstrapSecretHash(password);
+  const claim = `${secretHash}$claim_${crypto.randomUUID().replaceAll("-", "")}`;
+  const passwordHash = await hashPassword(password);
+  const nextAuthVersion = expectedAuthVersion + 1;
+  const results = await db.batch([
+    db
+      .prepare(
+        `UPDATE users
+         SET password_hash = ?,
+             auth_version = ?,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?
+           AND auth_version = ?
+           AND NOT EXISTS (
+             SELECT 1
+             FROM platform_settings
+             WHERE key = ?
+               AND (
+                 value = ?
+                 OR substr(value, 1, length(?) + 1) = ? || '$'
+               )
+           )`
+      )
+      .bind(
+        passwordHash,
+        nextAuthVersion,
+        userId,
+        expectedAuthVersion,
+        defaultAdminBootstrapConsumedSettingKey,
+        secretHash,
+        secretHash,
+        secretHash
+      ),
+    db
+      .prepare(
+        `INSERT INTO platform_settings (key, value, updated_at)
+         SELECT ?, ?, CURRENT_TIMESTAMP
+         WHERE EXISTS (
+             SELECT 1
+             FROM users
+             WHERE id = ?
+               AND auth_version = ?
+               AND password_hash = ?
+           )
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           updated_at = CURRENT_TIMESTAMP`
+      )
+      .bind(
+        defaultAdminBootstrapConsumedSettingKey,
+        claim,
+        userId,
+        nextAuthVersion,
+        passwordHash
+      ),
+    db
+      .prepare(
+        `DELETE FROM auth_sessions
+         WHERE user_id = ?
+           AND EXISTS (
+             SELECT 1
+             FROM users
+             WHERE id = auth_sessions.user_id
+               AND auth_version = ?
+               AND password_hash = ?
+           )
+           AND EXISTS (
+             SELECT 1
+             FROM platform_settings
+             WHERE key = ?
+               AND value = ?
+           )`
+      )
+      .bind(
+        userId,
+        nextAuthVersion,
+        passwordHash,
+        defaultAdminBootstrapConsumedSettingKey,
+        claim
+      )
+  ]);
+  return (results[0]?.meta.changes ?? 0) === 1 && (results[1]?.meta.changes ?? 0) === 1
+    ? nextAuthVersion
+    : null;
 };
 
 const verifyUserPassword = async (row: UserRow, password: string) =>
@@ -7929,6 +9094,7 @@ const getUserRowByDiscordAccount = async (db: D1Database, providerUserId: string
         users.username,
         users.display_name,
         users.password_hash,
+        users.auth_version,
         users.role,
         users.email_verified_at,
         users.date_of_birth,
@@ -8051,7 +9217,8 @@ const fetchDiscordProfile = async (context: AppContext, code: string) => {
     headers: {
       "content-type": "application/x-www-form-urlencoded"
     },
-    body: formData
+    body: formData,
+    signal: AbortSignal.timeout(outboundFetchTimeoutMs)
   });
   const tokenPayload = (await tokenResponse.json().catch(() => ({}))) as DiscordTokenResponse;
   if (!tokenResponse.ok || !tokenPayload.access_token) {
@@ -8061,7 +9228,8 @@ const fetchDiscordProfile = async (context: AppContext, code: string) => {
   const userResponse = await fetch("https://discord.com/api/users/@me", {
     headers: {
       authorization: `Bearer ${tokenPayload.access_token}`
-    }
+    },
+    signal: AbortSignal.timeout(outboundFetchTimeoutMs)
   });
   const profile = (await userResponse.json().catch(() => ({}))) as DiscordUserResponse;
   if (!userResponse.ok || !profile.id) {
@@ -8155,7 +9323,7 @@ const profileSectionFromQuery = (value: string | null | undefined): ProfileSecti
   return "artworks";
 };
 
-const novelProfileSectionFromQuery = (
+export const novelProfileSectionFromQuery = (
   value: string | null | undefined
 ): NovelProfileSection => {
   if (
@@ -8256,7 +9424,7 @@ const encodeNovelProfileCursor = (
     )
   );
 
-const decodeNovelProfileCursor = (
+export const decodeNovelProfileCursor = (
   value: string | null | undefined,
   section: NovelProfileSection
 ) => {
@@ -8357,9 +9525,9 @@ const profileCursorWhere = (
   }
   bindings.push(cursor.createdAt, cursor.createdAt, cursor.id);
   return `AND (
-    datetime(${createdAtExpression}) < datetime(?)
+    ${createdAtExpression} < ?
     OR (
-      datetime(${createdAtExpression}) = datetime(?)
+      ${createdAtExpression} = ?
       AND ${idExpression} < ?
     )
   )`;
@@ -8411,7 +9579,7 @@ const finishNovelProfilePage = async (
   };
 };
 
-const getNovelPageByCreator = async (
+export const getNovelPageByCreator = async (
   db: D1Database,
   userId: string,
   viewer: CurrentUser | undefined,
@@ -8426,27 +9594,18 @@ const getNovelPageByCreator = async (
   const cursorSql = profileCursorWhere(cursor, baseWhere.bindings, "novels.created_at", "novels.id");
   const rows = await db
     .prepare(
-      `${novelSelect}
+      `${novelSummarySelect}
        WHERE ${baseWhere.clauses.join("\n         AND ")}
          ${cursorSql}
-       ORDER BY datetime(novels.created_at) DESC, novels.id DESC
+       ORDER BY novels.created_at DESC, novels.id DESC
        LIMIT ?`
     )
     .bind(...baseWhere.bindings, profilePageLimit + 1)
     .all<NovelRow>();
-  const visibleRows = filterNovels(
-    rows.results.map((row) => novelFromRow(row, viewer)),
-    matureAccess,
-    "",
-    "",
-    "all"
-  )
-    .map((novel) => rows.results.find((row) => row.id === novel.id))
-    .filter((row): row is NovelRow => Boolean(row));
-  return finishNovelProfilePage(db, viewer, "novels", visibleRows);
+  return finishNovelProfilePage(db, viewer, "novels", rows.results);
 };
 
-const getBookmarkedNovelPage = async (
+export const getBookmarkedNovelPage = async (
   db: D1Database,
   userId: string,
   visibility: BookmarkVisibility,
@@ -8468,11 +9627,11 @@ const getBookmarkedNovelPage = async (
   );
   const rows = await db
     .prepare(
-      `${novelSelectWith(", favorite_novels.created_at AS favorite_created_at")}
+      `${novelSummarySelectWith(", favorite_novels.created_at AS favorite_created_at")}
        JOIN favorite_novels ON favorite_novels.novel_id = novels.id
        WHERE ${baseWhere.clauses.join("\n         AND ")}
          ${cursorSql}
-       ORDER BY datetime(favorite_novels.created_at) DESC, novels.id DESC
+       ORDER BY favorite_novels.created_at DESC, novels.id DESC
        LIMIT ?`
     )
     .bind(...baseWhere.bindings, profilePageLimit + 1)
@@ -8480,37 +9639,83 @@ const getBookmarkedNovelPage = async (
   const createdAtByNovelId = new Map(
     rows.results.map((row) => [row.id, row.favorite_created_at ?? row.created_at])
   );
-  const visibleRows = filterNovels(
-    rows.results.map((row) => novelFromRow(row, viewer)),
-    matureAccess,
-    "",
-    "",
-    "all"
-  )
-    .map((novel) => rows.results.find((row) => row.id === novel.id))
-    .filter((row): row is NovelRow & { favorite_created_at: string } => Boolean(row));
-  return finishNovelProfilePage(db, viewer, section, visibleRows, createdAtByNovelId);
+  return finishNovelProfilePage(db, viewer, section, rows.results, createdAtByNovelId);
 };
 
-const getPublicReadingListPageByUser = async (
+export const getPublicReadingListPageByUser = async (
   db: D1Database,
   userId: string,
+  viewer: CurrentUser | undefined,
+  matureAccess: MatureAccess,
   cursor: { createdAt: string; id: string } | undefined
 ) => {
+  const visibleWhere = novelVisibleWhereSql(viewer, {
+    includeOwnDrafts: viewer?.id === userId
+  });
+  addNovelMatureAccessWhere(visibleWhere.clauses, visibleWhere.bindings, matureAccess);
   const bindings: Array<string | number | null> = [userId, "public"];
-  const cursorSql = profileCursorWhere(cursor, bindings, "reading_lists.created_at", "reading_lists.id");
+  const cursorSql = profileCursorWhere(
+    cursor,
+    bindings,
+    "reading_lists.created_at",
+    "reading_lists.id"
+  );
   const rows = await db
     .prepare(
-      `${readingListSummarySelect}
-       WHERE reading_lists.user_id = ?
-         AND reading_lists.visibility = ?
-         AND reading_lists.deleted_at IS NULL
-         ${cursorSql}
-       GROUP BY reading_lists.id
-       ORDER BY datetime(reading_lists.created_at) DESC, reading_lists.id DESC
-       LIMIT ?`
+      `WITH selected_lists AS MATERIALIZED (
+         SELECT
+          reading_lists.id,
+          reading_lists.user_id,
+          reading_lists.title,
+          reading_lists.description,
+          reading_lists.visibility,
+          reading_lists.created_at,
+          reading_lists.updated_at,
+          reading_lists.deleted_at,
+          users.username AS user_handle,
+          users.display_name AS user_display_name,
+          creators.avatar_url AS user_avatar_url,
+          creators.bio AS user_bio,
+          creators.follower_count AS user_follower_count,
+          creators.following AS user_following,
+          users.profile_visibility AS user_profile_visibility,
+          users.suspended_at AS user_suspended_at
+         FROM reading_lists
+         JOIN users ON users.id = reading_lists.user_id
+         JOIN creators ON creators.id = reading_lists.user_id
+         WHERE reading_lists.user_id = ?
+           AND reading_lists.visibility = ?
+           AND reading_lists.deleted_at IS NULL
+           AND users.suspended_at IS NULL
+           ${cursorSql}
+         ORDER BY reading_lists.created_at DESC, reading_lists.id DESC
+         LIMIT ?
+       ),
+       visible_list_novels AS MATERIALIZED (
+         SELECT
+          selected_lists.id AS reading_list_id,
+          COUNT(novels.id) AS novel_count,
+          GROUP_CONCAT(novels.id) AS novel_ids
+         FROM selected_lists
+         CROSS JOIN reading_list_novels INDEXED BY idx_reading_list_novels_position
+         CROSS JOIN novels
+         CROSS JOIN users AS creator_user
+         WHERE reading_list_novels.reading_list_id = selected_lists.id
+           AND novels.id = reading_list_novels.novel_id
+           AND creator_user.id = novels.creator_id
+           AND ${visibleWhere.clauses.join("\n           AND ")}
+         GROUP BY selected_lists.id
+       )
+       SELECT
+        selected_lists.*,
+        COALESCE(visible_list_novels.novel_count, 0) AS novel_count,
+        visible_list_novels.novel_ids
+       FROM selected_lists
+       LEFT JOIN visible_list_novels
+         ON visible_list_novels.reading_list_id = selected_lists.id
+       ORDER BY selected_lists.created_at DESC, selected_lists.id DESC`
     )
-    .bind(...bindings, profilePageLimit + 1)
+    .bind(...bindings, profilePageLimit + 1, ...visibleWhere.bindings)
     .all<ReadingListRow>();
   const pageRows = rows.results.slice(0, profilePageLimit);
   const lastRow = pageRows.at(-1);
@@ -8526,7 +9731,7 @@ const getPublicReadingListPageByUser = async (
   };
 };
 
-const getPublicNovelSeriesPageByUser = async (
+export const getPublicNovelSeriesPageByUser = async (
   db: D1Database,
   userId: string,
   viewer: CurrentUser | undefined,
@@ -8538,29 +9743,72 @@ const getPublicNovelSeriesPageByUser = async (
     userId
   });
   addNovelMatureAccessWhere(baseWhere.clauses, baseWhere.bindings, matureAccess);
-  const bindings: Array<string | number | null> = [
-    userId,
-    ...baseWhere.bindings
-  ];
+  const bindings: Array<string | number | null> = [userId];
   const cursorSql = profileCursorWhere(cursor, bindings, "novel_series.created_at", "novel_series.id");
   const rows = await db
     .prepare(
-      `${novelSeriesSummarySelect}
-       WHERE novel_series.user_id = ?
-         AND novel_series.deleted_at IS NULL
-         AND EXISTS (
-           SELECT 1
-           FROM novels
-           JOIN users AS creator_user ON creator_user.id = novels.creator_id
-           WHERE ${baseWhere.clauses.join("\n             AND ")}
-             AND novels.series_id = novel_series.id
-         )
-         ${cursorSql}
-       GROUP BY novel_series.id
-       ORDER BY datetime(novel_series.created_at) DESC, novel_series.id DESC
-       LIMIT ?`
+      `WITH selected_series AS MATERIALIZED (
+         SELECT
+          novel_series.id,
+          novel_series.user_id,
+          novel_series.title,
+          novel_series.description,
+          novel_series.created_at,
+          novel_series.updated_at,
+          novel_series.deleted_at,
+          users.username AS user_handle,
+          users.display_name AS user_display_name,
+          creators.avatar_url AS user_avatar_url,
+          creators.bio AS user_bio,
+          creators.follower_count AS user_follower_count,
+          creators.following AS user_following,
+          users.profile_visibility AS user_profile_visibility,
+          users.suspended_at AS user_suspended_at
+         FROM novel_series
+         JOIN users ON users.id = novel_series.user_id
+         JOIN creators ON creators.id = novel_series.user_id
+         WHERE novel_series.user_id = ?
+           AND novel_series.deleted_at IS NULL
+           AND users.suspended_at IS NULL
+           ${cursorSql}
+           AND EXISTS (
+             SELECT 1
+             FROM novels INDEXED BY idx_novels_series_chapter
+             CROSS JOIN users AS creator_user
+             WHERE novels.series_id = novel_series.id
+               AND creator_user.id = novels.creator_id
+               AND ${baseWhere.clauses.join("\n               AND ")}
+           )
+         ORDER BY novel_series.created_at DESC, novel_series.id DESC
+         LIMIT ?
+       ),
+       visible_series_novels AS MATERIALIZED (
+         SELECT
+          selected_series.id AS series_id,
+          COUNT(novels.id) AS novel_count,
+          GROUP_CONCAT(novels.id) AS novel_ids
+         FROM selected_series
+         CROSS JOIN novels INDEXED BY idx_novels_series_chapter
+         CROSS JOIN users AS creator_user
+         WHERE novels.series_id = selected_series.id
+           AND creator_user.id = novels.creator_id
+           AND ${baseWhere.clauses.join("\n           AND ")}
+         GROUP BY selected_series.id
+       )
+       SELECT
+        selected_series.*,
+        visible_series_novels.novel_count,
+        visible_series_novels.novel_ids
+       FROM selected_series
+       JOIN visible_series_novels ON visible_series_novels.series_id = selected_series.id
+       ORDER BY selected_series.created_at DESC, selected_series.id DESC`
     )
-    .bind(...bindings, profilePageLimit + 1)
+    .bind(
+      ...bindings,
+      ...baseWhere.bindings,
+      profilePageLimit + 1,
+      ...baseWhere.bindings
+    )
     .all<NovelSeriesRow>();
   const pageRows = rows.results.slice(0, profilePageLimit);
   const lastRow = pageRows.at(-1);
@@ -8576,7 +9824,7 @@ const getPublicNovelSeriesPageByUser = async (
   };
 };
 
-const getNovelStatsForProfile = async (
+export const getNovelStatsForProfile = async (
   db: D1Database,
   userId: string,
   viewer: CurrentUser | undefined,
@@ -8608,7 +9856,7 @@ const getNovelStatsForProfile = async (
   return row;
 };
 
-const getBookmarkedNovelCountForProfile = async (
+export const getBookmarkedNovelCountForProfile = async (
   db: D1Database,
   userId: string,
   visibility: BookmarkVisibility,
@@ -8633,7 +9881,7 @@ const getBookmarkedNovelCountForProfile = async (
   return row?.count ?? 0;
 };
 
-const getPublicReadingListCountForProfile = async (db: D1Database, userId: string) => {
+export const getPublicReadingListCountForProfile = async (db: D1Database, userId: string) => {
   const row = await db
     .prepare(
       `SELECT COUNT(*) AS count
@@ -8647,7 +9895,7 @@ const getPublicReadingListCountForProfile = async (db: D1Database, userId: strin
   return row?.count ?? 0;
 };
 
-const getPublicNovelSeriesCountForProfile = async (
+export const getPublicNovelSeriesCountForProfile = async (
   db: D1Database,
   userId: string,
   viewer: CurrentUser | undefined,
@@ -8972,7 +10220,7 @@ const getPublicSeriesCountForProfile = async (db: D1Database, userId: string) =>
   return row?.count ?? 0;
 };
 
-const getFollowingCountForProfile = async (db: D1Database, userId: string) => {
+export const getFollowingCountForProfile = async (db: D1Database, userId: string) => {
   const row = await db
     .prepare(
       `SELECT COUNT(*) AS count
@@ -9114,41 +10362,52 @@ const getProfileFollowPage = async (
 
 const getRankingItems = async (
   db: D1Database,
-  artworks: Artwork[],
+  viewer: CurrentUser | undefined,
+  matureAccess: MatureAccess,
   period: RankingPeriod,
   limit: number
 ) => {
-  if (artworks.length === 0) {
-    return [];
-  }
-
   const interval = period === "weekly" ? "-7 days" : "-1 day";
-  const placeholders = artworks.map(() => "?").join(", ");
+  const baseWhere = galleryAccessWhere(
+    viewer,
+    matureAccess,
+    matureAccess.allowed ? "all" : "general"
+  );
   const result = await db
     .prepare(
-      `SELECT artwork_id, COUNT(*) AS score
-       FROM artwork_likes
-       WHERE artwork_id IN (${placeholders})
-         AND datetime(created_at) >= datetime('now', ?)
-       GROUP BY artwork_id`
+      `SELECT artworks.id, COALESCE(recent_likes.score, 0) AS score
+       FROM artworks
+       JOIN creators ON creators.id = artworks.creator_id
+       JOIN users AS creator_user ON creator_user.id = artworks.creator_id
+       LEFT JOIN (
+         SELECT artwork_likes.artwork_id, COUNT(*) AS score
+         FROM artwork_likes INDEXED BY idx_artwork_likes_created_artwork
+         WHERE artwork_likes.created_at >= datetime('now', ?)
+         GROUP BY artwork_likes.artwork_id
+       ) AS recent_likes ON recent_likes.artwork_id = artworks.id
+       WHERE ${baseWhere.clauses.join("\n         AND ")}
+         AND (
+           COALESCE(recent_likes.score, 0) > 0
+           OR COALESCE(artworks.like_count, 0) > 0
+         )
+       ORDER BY
+         COALESCE(recent_likes.score, 0) DESC,
+         COALESCE(artworks.like_count, 0) DESC,
+         artworks.created_at DESC,
+         artworks.id DESC
+       LIMIT ?`
     )
-    .bind(...artworks.map((artwork) => artwork.id), interval)
-    .all<{ artwork_id: string; score: number }>();
-  const scoreByArtworkId = new Map(result.results.map((row) => [row.artwork_id, row.score]));
-
-  return [...artworks]
-    .map((artwork) => ({
-      artwork,
-      score: scoreByArtworkId.get(artwork.id) ?? 0
-    }))
-    .filter((item) => item.score > 0 || item.artwork.likeCount > 0)
-    .sort(
-      (left, right) =>
-        right.score - left.score ||
-        right.artwork.likeCount - left.artwork.likeCount ||
-        new Date(right.artwork.createdAt).getTime() - new Date(left.artwork.createdAt).getTime()
-    )
-    .slice(0, limit);
+    .bind(interval, ...baseWhere.bindings, Math.min(Math.max(limit, 1), 50))
+    .all<{ id: string; score: number }>();
+  const artworkById = await getArtworksByIds(
+    db,
+    result.results.map((row) => row.id),
+    viewer
+  );
+  return result.results.flatMap((row) => {
+    const artwork = artworkById.get(row.id);
+    return artwork ? [{ artwork, score: row.score ?? 0 }] : [];
+  });
 };
 
 const getArtworksByIds = async (
@@ -9167,6 +10426,7 @@ const getArtworksByIds = async (
       `${artworkSelect}
        WHERE artworks.id IN (${placeholders})
          AND artworks.hidden_at IS NULL
+         AND creator_user.suspended_at IS NULL
          AND ${publicArtworkVisibilitySql}
          AND ${profileVisibilitySql("creator_user")}`
     )
@@ -9195,21 +10455,19 @@ const getNovelsByIds = async (
   clauses.push("COALESCE(novels.visibility, 'public') = 'public'");
   clauses.push(`novels.id IN (${placeholders})`);
   bindings.push(...uniqueIds);
+  addNovelMatureAccessWhere(clauses, bindings, matureAccess);
   const result = await db
     .prepare(
-      `${novelSelect}
+      `${novelSummarySelect}
        WHERE ${clauses.join("\n         AND ")}`
     )
     .bind(...bindings)
     .all<NovelRow>();
-  const novels = filterNovels(
-    result.results.map((row) => novelFromRow(row, viewer)),
-    matureAccess,
-    "",
-    "",
-    matureAccess.allowed ? "all" : "general"
+  const hydrated = await withViewerNovelInteractions(
+    db,
+    viewer?.id,
+    result.results.map((row) => novelFromRow(row, viewer))
   );
-  const hydrated = await withViewerNovelInteractions(db, viewer?.id, novels);
   return new Map(hydrated.map((novel) => [novel.id, novel]));
 };
 
@@ -9219,7 +10477,6 @@ const ensureCreatorProfile = async (
   profile: {
     username: string;
     displayName: string;
-    avatarUrl: string;
     websiteUrl: string;
     bio: string;
   }
@@ -9231,11 +10488,10 @@ const ensureCreatorProfile = async (
        ON CONFLICT(id) DO UPDATE SET
          handle = excluded.handle,
          display_name = excluded.display_name,
-         avatar_url = excluded.avatar_url,
          bio = excluded.bio,
          website_url = excluded.website_url`
     )
-    .bind(user.id, profile.username, profile.displayName, profile.avatarUrl, profile.bio, profile.websiteUrl)
+    .bind(user.id, profile.username, profile.displayName, "", profile.bio, profile.websiteUrl)
     .run();
 };
 
@@ -9314,7 +10570,7 @@ const notificationPreferenceEnabled = (
   return preferences.moderation;
 };
 
-const createNotification = async (
+export const createNotification = async (
   db: D1Database,
   params: {
     userId: string;
@@ -9356,7 +10612,7 @@ const createNotification = async (
   }
 };
 
-const createActivityEvent = async (
+export const createActivityEvent = async (
   db: D1Database,
   params: {
     actorUserId: string;
@@ -9372,8 +10628,8 @@ const createActivityEvent = async (
     await db
       .prepare(
         `INSERT INTO activity_events
-          (id, actor_user_id, type, artwork_id, novel_id, comment_id, target_user_id, message)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+          (id, actor_user_id, type, artwork_id, novel_id, comment_id, target_user_id, message, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ${d1IsoNowSql})`
       )
       .bind(
         `act_${crypto.randomUUID().replaceAll("-", "")}`,
@@ -9918,7 +11174,7 @@ const getSeriesArtworkPage = async (
   };
 };
 
-const escapeSqlLike = (value: string) => value.replace(/[\\%_]/g, (match) => `\\${match}`);
+export const escapeSqlLike = (value: string) => value.replace(/[\\%_]/g, (match) => `\\${match}`);
 
 const normalizeCollectionDiscoveryQuery = (value: string | null | undefined) =>
   (value ?? "").trim().replace(/\s+/g, " ").slice(0, 120);
@@ -10428,14 +11684,37 @@ const getCreatorDiscoveryPage = async (
   };
 };
 
-const normalizeUploadFiles = (value: unknown) => {
+export const normalizeUploadFiles = (value: unknown) => {
   const values = Array.isArray(value) ? value : [value];
   return values.filter((item): item is File => item instanceof File);
 };
 
+const authSessionPayload = async (context: AppContext): Promise<AuthSessionResponse> => {
+  const user = await getCurrentUser(context.env.DB, context.req.raw);
+  const sessionToken = getCookie(context.req.raw, sessionCookieName);
+  const csrfToken = user && sessionToken ? await issueCsrfToken(context, sessionToken) : null;
+  context.header("Cache-Control", "no-store");
+  if (!user) {
+    context.header("Set-Cookie", clearSessionCookie(context), { append: true });
+    context.header("Set-Cookie", clearCsrfCookie(context), { append: true });
+  }
+  return {
+    user: user ? publicAuthUser(user) : null,
+    csrfToken
+  };
+};
+
 app.get("/api/auth/config", (context) =>
   context.json<AuthConfigResponse>({
-    turnstileSiteKey: context.env.PUBLIC_TURNSTILE_SITE_KEY,
+    turnstileSiteKey: publicTurnstileSiteKey(context.env),
+    discordEnabled: discordAuthConfigured(context.env)
+  })
+);
+
+app.get("/api/auth/bootstrap", async (context) =>
+  context.json<AuthBootstrapResponse>({
+    ...(await authSessionPayload(context)),
+    turnstileSiteKey: publicTurnstileSiteKey(context.env),
     discordEnabled: discordAuthConfigured(context.env)
   })
 );
@@ -10696,17 +11975,7 @@ app.post("/api/auth/discord/verify", async (context) => {
 });
 
 app.get("/api/auth/session", async (context) => {
-  const user = await getCurrentUser(context.env.DB, context.req.raw);
-  const sessionToken = getCookie(context.req.raw, sessionCookieName);
-  const csrfToken = user && sessionToken ? await issueCsrfToken(context, sessionToken) : null;
-  if (!user) {
-    context.header("Set-Cookie", clearSessionCookie(context), { append: true });
-    context.header("Set-Cookie", clearCsrfCookie(context), { append: true });
-  }
-  return context.json<AuthSessionResponse>({
-    user: user ? publicAuthUser(user) : null,
-    csrfToken
-  });
+  return context.json<AuthSessionResponse>(await authSessionPayload(context));
 });
 
 app.get("/api/search/suggestions", async (context) => {
@@ -10885,197 +12154,7 @@ app.get("/api/search/suggestions", async (context) => {
   });
 });
 
-app.get("/api/novels/search/suggestions", async (context) => {
-  const query = (context.req.query("q") ?? "").trim().slice(0, 80);
-  const limit = Math.min(
-    10,
-    Math.max(3, Number.parseInt(context.req.query("limit") ?? "6", 10) || 6)
-  );
-  const viewer = context.env.DB ? await getCurrentUser(context.env.DB, context.req.raw) : undefined;
-  const matureAccess = matureAccessFor(context, viewer);
-  if (!context.env.DB || query.length < 2) {
-    return context.json<NovelSearchSuggestionsResponse>({
-      query,
-      tags: [],
-      creators: [],
-      novels: []
-    });
-  }
-
-  const db = context.env.DB;
-  const loweredQuery = query.toLowerCase();
-  const pattern = `%${escapeSqlLike(loweredQuery)}%`;
-  const prefixPattern = `${escapeSqlLike(loweredQuery)}%`;
-  const normalizedTag = normalizeTagName(query);
-  const novelWhere = novelVisibleWhereSql(viewer);
-  addNovelMatureAccessWhere(novelWhere.clauses, novelWhere.bindings, matureAccess);
-  const novelWhereSql = novelWhere.clauses.join("\n         AND ");
-  const tagWhere = novelVisibleWhereSql(viewer);
-  addNovelMatureAccessWhere(tagWhere.clauses, tagWhere.bindings, matureAccess);
-  const tagWhereSql = tagWhere.clauses.join("\n         AND ");
-  const creatorNovelClauses = [
-    "creator_novels.creator_id = creators.id",
-    "creator_novels.deleted_at IS NULL",
-    "COALESCE(creator_novels.is_draft, 0) = 0",
-    "COALESCE(creator_novels.visibility, 'public') = 'public'"
-  ];
-  if (!matureAccess.allowed) {
-    creatorNovelClauses.push(
-      "creator_novels.mature = 0",
-      "COALESCE(creator_novels.mature_rating, 'general') = 'general'"
-    );
-  }
-  const creatorClauses = [
-    "creator_user.suspended_at IS NULL",
-    profileVisibilitySql("creator_user"),
-    `(lower(creators.handle) LIKE ? ESCAPE '\\'
-      OR lower(creators.display_name) LIKE ? ESCAPE '\\')`,
-    `EXISTS (
-      SELECT 1
-      FROM novels AS creator_novels
-      WHERE ${creatorNovelClauses.join("\n        AND ")}
-    )`
-  ];
-  const creatorBindings: Array<string | number | null> = [
-    ...profileVisibilityBindValues(viewer),
-    pattern,
-    pattern
-  ];
-  if (viewer) {
-    creatorClauses.push(
-      `NOT EXISTS (
-        SELECT 1
-        FROM user_blocks
-        WHERE (blocker_user_id = ? AND blocked_user_id = creators.id)
-           OR (blocker_user_id = creators.id AND blocked_user_id = ?)
-      )`
-    );
-    creatorBindings.push(viewer.id, viewer.id);
-  }
-
-  const [tagRows, creatorRows, novelRows] = await Promise.all([
-    db
-      .prepare(
-        `SELECT novel_tags.tag AS name, COUNT(DISTINCT novels.id) AS count
-         FROM novel_tags
-         JOIN novels ON novels.id = novel_tags.novel_id
-         JOIN creators ON creators.id = novels.creator_id
-         JOIN users AS creator_user ON creator_user.id = novels.creator_id
-         WHERE ${tagWhereSql}
-           AND lower(novel_tags.tag) LIKE ? ESCAPE '\\'
-         GROUP BY novel_tags.tag
-         ORDER BY
-           CASE
-             WHEN lower(novel_tags.tag) = ? THEN 0
-             WHEN lower(novel_tags.tag) LIKE ? ESCAPE '\\' THEN 1
-             ELSE 2
-           END,
-           count DESC,
-           novel_tags.tag
-         LIMIT ?`
-      )
-      .bind(...tagWhere.bindings, pattern, normalizedTag, prefixPattern, limit)
-      .all<{ name: string; count: number }>(),
-    db
-      .prepare(
-        `SELECT
-          creators.id,
-          creators.handle,
-          creators.display_name,
-          creators.avatar_url,
-          creators.bio,
-          creators.follower_count,
-          creators.following
-         FROM creators
-         JOIN users AS creator_user ON creator_user.id = creators.id
-         WHERE ${creatorClauses.join("\n           AND ")}
-         ORDER BY
-           CASE
-             WHEN lower(creators.handle) = ? THEN 0
-             WHEN lower(creators.handle) LIKE ? ESCAPE '\\' THEN 1
-             WHEN lower(creators.display_name) LIKE ? ESCAPE '\\' THEN 2
-             ELSE 3
-           END,
-           creators.follower_count DESC,
-           creators.handle
-         LIMIT ?`
-      )
-      .bind(...creatorBindings, loweredQuery, prefixPattern, prefixPattern, limit)
-      .all<{
-        id: string;
-        handle: string;
-        display_name: string;
-        avatar_url: string;
-        bio: string;
-        follower_count: number;
-        following: number;
-      }>(),
-    db
-      .prepare(
-        `${novelSelect}
-         WHERE ${novelWhereSql}
-           AND (
-             lower(novels.title) LIKE ? ESCAPE '\\'
-             OR lower(novels.description) LIKE ? ESCAPE '\\'
-             OR lower(novels.excerpt) LIKE ? ESCAPE '\\'
-           )
-         ORDER BY
-           CASE
-             WHEN lower(novels.title) = ? THEN 0
-             WHEN lower(novels.title) LIKE ? ESCAPE '\\' THEN 1
-             ELSE 2
-           END,
-           datetime(novels.created_at) DESC,
-           novels.id DESC
-         LIMIT ?`
-      )
-      .bind(
-        ...novelWhere.bindings,
-        pattern,
-        pattern,
-        pattern,
-        loweredQuery,
-        prefixPattern,
-        limit
-      )
-      .all<NovelRow>()
-  ]);
-
-  const creators = await withViewerCreatorFollowing(
-    db,
-    viewer?.id,
-    creatorRows.results.map((row) => ({
-      id: row.id,
-      handle: row.handle,
-      displayName: row.display_name,
-      avatarUrl: row.avatar_url,
-      bio: row.bio,
-      followerCount: row.follower_count,
-      following: Boolean(row.following)
-    }))
-  );
-  const novels = await withViewerNovelInteractions(
-    db,
-    viewer?.id,
-    novelRows.results.map((row) => novelFromRow(row, viewer))
-  );
-
-  return context.json<NovelSearchSuggestionsResponse>({
-    query,
-    tags: tagRows.results.map((row) => ({ name: row.name, count: row.count })),
-    creators,
-    novels: novels.map((novel) => ({
-      id: novel.id,
-      title: novel.title,
-      coverColor: novel.coverColor,
-      creator: {
-        username: novel.creator.handle,
-        displayName: novel.creator.displayName
-      },
-      matureRating: novel.matureRating
-    }))
-  });
-});
+registerNovelRoutes(app);
 
 app.get("/api/notifications", async (context) => {
   if (!context.env.DB) {
@@ -11198,20 +12277,12 @@ app.get("/api/activity", async (context) => {
   if (requestedScope === "following" && !viewer) {
     return context.json({ message: "Sign in to view followed activity." }, 401);
   }
-  const rateLimitError = await enforceRateLimit(context, {
-    action: `activity:${scope}`,
-    userId: viewer?.id,
-    ...rateLimitDefaults.activity
-  });
-  if (rateLimitError) {
-    return rateLimitError;
-  }
-
   const limit = Math.min(
     40,
     Math.max(6, Number.parseInt(context.req.query("limit") ?? "12", 10) || 12)
   );
   const offset = Math.max(0, Number.parseInt(context.req.query("cursor") ?? "0", 10) || 0);
+  const scanLimit = limit * 3;
   const matureAccess = matureAccessFor(context, viewer);
   const hiddenUserIds = await hiddenUserIdsForViewer(context.env.DB, viewer?.id);
   const where =
@@ -11222,6 +12293,10 @@ app.get("/api/activity", async (context) => {
            WHERE follower_creator_id = ?
          )`
       : "";
+  const activityEventsFromSql =
+    scope === "global"
+      ? "activity_events INDEXED BY idx_activity_events_created"
+      : "activity_events";
   const rows = await context.env.DB.prepare(
     `SELECT
       activity_events.id,
@@ -11241,7 +12316,7 @@ app.get("/api/activity", async (context) => {
       target.profile_visibility AS target_profile_visibility,
       activity_events.message,
       activity_events.created_at
-     FROM activity_events
+     FROM ${activityEventsFromSql}
      JOIN users AS actor ON actor.id = activity_events.actor_user_id
      LEFT JOIN creators AS actor_creator ON actor_creator.id = actor.id
      LEFT JOIN users AS target ON target.id = activity_events.target_user_id
@@ -11249,17 +12324,19 @@ app.get("/api/activity", async (context) => {
      ${where}
        ${where ? "AND" : "WHERE"} actor.suspended_at IS NULL
        AND (target.id IS NULL OR target.suspended_at IS NULL)
-     ORDER BY datetime(activity_events.created_at) DESC
+     ORDER BY activity_events.created_at DESC
      LIMIT ?
      OFFSET ?`
   )
-    .bind(...(scope === "following" && viewer ? [viewer.id] : []), limit * 3, offset)
+    .bind(...(scope === "following" && viewer ? [viewer.id] : []), scanLimit + 1, offset)
     .all<ActivityEventRow>();
 
-  const artworkIds = rows.results
+  const candidateRows = rows.results.slice(0, scanLimit);
+
+  const artworkIds = candidateRows
     .map((row) => row.artwork_id)
     .filter((id): id is string => Boolean(id));
-  const novelIds = rows.results
+  const novelIds = candidateRows
     .map((row) => row.novel_id)
     .filter((id): id is string => Boolean(id));
   const [artworkMap, novelMap] = await Promise.all([
@@ -11267,8 +12344,10 @@ app.get("/api/activity", async (context) => {
     getNovelsByIds(context.env.DB, novelIds, viewer, matureAccess)
   ]);
   const activities: ActivityItem[] = [];
+  let consumedRowCount = 0;
 
-  for (const row of rows.results) {
+  for (const row of candidateRows) {
+    consumedRowCount += 1;
     if (hiddenUserIds.has(row.actor_user_id) || (row.target_user_id && hiddenUserIds.has(row.target_user_id))) {
       continue;
     }
@@ -11317,10 +12396,11 @@ app.get("/api/activity", async (context) => {
       break;
     }
   }
+  const hasMore = consumedRowCount < candidateRows.length || rows.results.length > scanLimit;
 
   return context.json<ActivityResponse>({
     activities,
-    nextCursor: rows.results.length > limit ? String(offset + rows.results.length) : null,
+    nextCursor: hasMore ? String(offset + consumedRowCount) : null,
     scope,
     matureAccess
   });
@@ -11430,7 +12510,8 @@ app.get("/api/tags/:tag", async (context) => {
       "",
       tag,
       limit,
-      galleryCursor
+      galleryCursor,
+      true
     ),
     getSubscribedTags(context.env.DB, viewer?.id),
     getRelatedTagsForTag(context.env.DB, viewer, matureAccess, rating, tag)
@@ -11442,7 +12523,7 @@ app.get("/api/tags/:tag", async (context) => {
     artworks: galleryPage.artworks,
     relatedTags,
     nextCursor: galleryPage.nextCursor,
-    totalCount: galleryPage.totalCount,
+    totalCount: galleryPage.totalCount ?? 0,
     sort,
     rating,
     matureAccess
@@ -11870,31 +12951,6 @@ app.post("/api/collections/:id/items", async (context) => {
     return context.json({ message: "Collection not found." }, 404);
   }
 
-  const artwork = await context.env.DB.prepare(
-    `SELECT id, creator_id, mature, mature_rating
-     FROM artworks
-     WHERE id = ?
-       AND hidden_at IS NULL
-     LIMIT 1`
-  )
-    .bind(parsed.data.artworkId)
-    .first<{ id: string; creator_id: string; mature: number; mature_rating: string | null }>();
-  if (!artwork) {
-    return context.json({ message: "Artwork not found." }, 404);
-  }
-  if (!(await canViewCreatorProfile(context.env.DB, artwork.creator_id, user))) {
-    return context.json({ message: "Artwork not found." }, 404);
-  }
-  if (await userBlockedPair(context.env.DB, user.id, artwork.creator_id)) {
-    return context.json({ message: "Artwork not found." }, 404);
-  }
-  if (
-    (Boolean(artwork.mature) || asMatureRating(artwork.mature_rating) !== "general") &&
-    !matureAccessFor(context, user).allowed
-  ) {
-    return context.json({ message: "Artwork not found." }, 404);
-  }
-
   const existing = await context.env.DB.prepare(
     `SELECT artwork_id
      FROM collection_items
@@ -11902,27 +12958,34 @@ app.post("/api/collections/:id/items", async (context) => {
        AND artwork_id = ?
      LIMIT 1`
   )
-    .bind(collectionId, artwork.id)
+    .bind(collectionId, parsed.data.artworkId)
     .first<{ artwork_id: string }>();
+  const artwork = existing
+    ? undefined
+    : await getArtworkInteractionTarget(context, parsed.data.artworkId, user);
+  if (!existing && !artwork) {
+    return context.json({ message: "Artwork not found." }, 404);
+  }
+  const artworkId = parsed.data.artworkId;
   const added = !existing;
   if (existing) {
     await context.env.DB.batch([
       context.env.DB.prepare(
         "DELETE FROM collection_items WHERE collection_id = ? AND artwork_id = ?"
-      ).bind(collectionId, artwork.id),
+      ).bind(collectionId, artworkId),
       context.env.DB.prepare(
         `UPDATE collections
          SET cover_artwork_id = NULL,
              updated_at = CURRENT_TIMESTAMP
          WHERE id = ?
            AND cover_artwork_id = ?`
-      ).bind(collectionId, artwork.id)
+      ).bind(collectionId, artworkId)
     ]);
   } else {
     await context.env.DB.prepare(
       "INSERT OR IGNORE INTO collection_items (collection_id, artwork_id) VALUES (?, ?)"
     )
-      .bind(collectionId, artwork.id)
+      .bind(collectionId, artworkId)
       .run();
   }
 
@@ -11934,14 +12997,14 @@ app.post("/api/collections/:id/items", async (context) => {
   )).find(
     (item) => item.id === collectionId
   );
-  const updatedArtwork = await getArtworkFromD1(context.env.DB, artwork.id, user);
-  if (!updatedCollection || !updatedArtwork) {
+  const updatedArtwork = await getArtworkFromD1(context.env.DB, artworkId, user);
+  if (!updatedCollection || (added && !updatedArtwork)) {
     return context.json({ message: "Collection could not be loaded." }, 500);
   }
 
   return context.json<CollectionItemResponse>({
     collection: updatedCollection,
-    artwork: updatedArtwork.artwork,
+    artwork: updatedArtwork?.artwork ?? null,
     added,
     message: added ? "Artwork added to collection." : "Artwork removed from collection."
   });
@@ -12402,6 +13465,7 @@ app.post("/api/auth/register", async (context) => {
       username,
       display_name,
       password_hash,
+      auth_version,
       role,
       email_verified_at,
       date_of_birth,
@@ -12427,7 +13491,12 @@ app.post("/api/auth/register", async (context) => {
   const authUser = authUserFromRow(user);
   const verificationToken = await createVerificationToken(context.env.DB, authUser.id);
   await sendVerificationEmail(context.env, authUser, verificationToken);
-  const sessionToken = await createSession(context.env.DB, context, authUser.id);
+  const sessionToken = await createSession(
+    context.env.DB,
+    context,
+    authUser.id,
+    user.auth_version
+  );
   context.header("Set-Cookie", sessionCookie(context, sessionToken), { append: true });
   const csrfToken = await issueCsrfToken(context, sessionToken);
 
@@ -12471,6 +13540,7 @@ app.post("/api/auth/login", async (context) => {
       username,
       display_name,
       password_hash,
+      auth_version,
       role,
       email_verified_at,
       date_of_birth,
@@ -12496,14 +13566,6 @@ app.post("/api/auth/login", async (context) => {
     user && !validStoredPassword
       ? await isDefaultAdminBootstrapPassword(context.env.DB, context.env, user, parsed.data.password)
       : false;
-  if (user && validBootstrapPassword) {
-    try {
-      await updateDefaultAdminBootstrapPassword(context.env.DB, user.id, parsed.data.password);
-    } catch (error) {
-      console.error("Unable to update default admin bootstrap password", error);
-      console.warn("Continuing default admin bootstrap login without updating the stored password.");
-    }
-  }
 
   if (!user || (!validStoredPassword && !validBootstrapPassword)) {
     return context.json({ message: "Email, username, or password is incorrect." }, 401);
@@ -12511,15 +13573,62 @@ app.post("/api/auth/login", async (context) => {
   if (user.suspended_at) {
     return context.json({ message: "This account is suspended." }, 403);
   }
-
-  const mfaMethods = await getEnabledMfaMethods(context.env.DB, user.id);
-  if (mfaMethods.length > 0) {
-    return context.json<AuthLoginResponse>(
-      await createMfaChallenge(context.env.DB, context, user, mfaMethods)
+  let authenticatedUser = user;
+  if (validBootstrapPassword) {
+    const nextAuthVersion = await updateDefaultAdminBootstrapPassword(
+      context.env.DB,
+      context.env,
+      user.id,
+      parsed.data.password,
+      user.auth_version
     );
+    if (!nextAuthVersion) {
+      return context.json({ message: "Email, username, or password is incorrect." }, 401);
+    }
+    const refreshedUser = await getUserRowById(context.env.DB, user.id);
+    if (!refreshedUser || refreshedUser.auth_version !== nextAuthVersion) {
+      return context.json({ message: "Sign-in state changed. Try again." }, 401);
+    }
+    authenticatedUser = refreshedUser;
+  } else if (validStoredPassword && passwordHashNeedsUpgrade(user.password_hash)) {
+    try {
+      await context.env.DB
+        .prepare(
+          `UPDATE users
+           SET password_hash = ?,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = ?
+             AND password_hash = ?`
+        )
+        .bind(
+          await hashPassword(parsed.data.password),
+          user.id,
+          user.password_hash
+        )
+        .run();
+    } catch (error) {
+      console.warn("Unable to upgrade password hash work factor", error);
+    }
   }
 
-  return completeLogin(context, user, {
+  const mfaMethods = await getEnabledMfaMethods(context.env.DB, authenticatedUser.id);
+  if (mfaMethods.length > 0) {
+    try {
+      return context.json<AuthLoginResponse>(
+        await createMfaChallenge(context.env.DB, context, authenticatedUser, mfaMethods)
+      );
+    } catch (error) {
+      if (error instanceof AuthStateChangedError) {
+        return context.json(
+          { message: "Sign-in state changed. Try again with your current credentials." },
+          401
+        );
+      }
+      throw error;
+    }
+  }
+
+  return completeLogin(context, authenticatedUser, {
     authMethod: "password",
     rememberMe: parsed.data.rememberMe
   });
@@ -12542,27 +13651,53 @@ app.post("/api/auth/mfa/verify", async (context) => {
     return rateLimitError;
   }
 
+  const tokenHash = await sha256(parsed.data.mfaToken);
   const challenge = await context.env.DB.prepare(
-    `SELECT id, user_id, email_code_hash, client_ip_hash, user_agent
+    `SELECT id, user_id, auth_version, email_code_hash, client_ip_hash, user_agent, attempt_count
      FROM auth_mfa_challenges
      WHERE token_hash = ?
        AND consumed_at IS NULL
        AND datetime(expires_at) > datetime('now')
+       AND attempt_count < ?
      LIMIT 1`
   )
-    .bind(await sha256(parsed.data.mfaToken))
+    .bind(tokenHash, mfaChallengeMaxAttempts)
     .first<MfaChallengeRow>();
   if (!challenge) {
     return context.json({ message: "Verification challenge is invalid or expired." }, 400);
   }
 
+  const currentIpHash = await currentClientIpHash(context);
+  const matchesClient =
+    (await constantTimeStringEqual(challenge.client_ip_hash, currentIpHash)) &&
+    challenge.user_agent === requestUserAgent(context);
+  if (!matchesClient) {
+    await consumeMfaChallenge(context.env.DB, challenge.id, challenge.user_id);
+    return context.json({ message: "Verification challenge is invalid or expired." }, 400);
+  }
+
+  const userRateLimitError = await enforceRateLimit(context, {
+    action: "auth:mfa-verify-user",
+    userId: challenge.user_id,
+    ...rateLimitDefaults.auth
+  });
+  if (userRateLimitError) {
+    return userRateLimitError;
+  }
+
   const user = await getUserRowById(context.env.DB, challenge.user_id);
-  if (!user || user.suspended_at) {
+  if (!user || user.suspended_at || user.auth_version !== challenge.auth_version) {
+    await consumeMfaChallenge(context.env.DB, challenge.id, challenge.user_id);
     return context.json({ message: "Verification challenge is invalid or expired." }, 400);
   }
   const methods = await getEnabledMfaMethods(context.env.DB, user.id);
   if (!methods.includes(parsed.data.method)) {
     return context.json({ message: "Verification method is not enabled." }, 400);
+  }
+
+  if (!(await reserveMfaChallengeAttempt(context.env.DB, challenge, tokenHash))) {
+    await consumeMfaChallengeIfExhausted(context.env.DB, challenge);
+    return context.json({ message: "Verification challenge is invalid or expired." }, 400);
   }
 
   let verified = false;
@@ -12578,18 +13713,28 @@ app.post("/api/auth/mfa/verify", async (context) => {
     )
       .bind(user.id)
       .first<TotpCredentialRow>();
-    verified = totp ? await verifyTotpCode(totp.secret_base32, parsed.data.code) : false;
+    if (totp) {
+      try {
+        const decrypted = await decryptTotpSecret(context.env, user.id, totp.secret_base32);
+        verified = await verifyTotpCode(decrypted.secretBase32, parsed.data.code);
+        if (verified) {
+          await rotateTotpCredentialIfNeeded(context.env.DB, context.env, totp, decrypted);
+        }
+      } catch (error) {
+        console.error("Unable to decrypt TOTP credential", error);
+        return context.json({ message: "Authenticator verification is temporarily unavailable." }, 503);
+      }
+    }
   }
 
   if (!verified) {
+    await consumeMfaChallengeIfExhausted(context.env.DB, challenge);
     return context.json({ message: "Verification code is incorrect." }, 403);
   }
 
-  await context.env.DB.prepare(
-    "UPDATE auth_mfa_challenges SET consumed_at = CURRENT_TIMESTAMP WHERE id = ?"
-  )
-    .bind(challenge.id)
-    .run();
+  if (!(await consumeMfaChallenge(context.env.DB, challenge.id, challenge.user_id))) {
+    return context.json({ message: "Verification challenge is invalid or expired." }, 400);
+  }
 
   return completeLogin(context, user, {
     authMethod: "password",
@@ -12666,6 +13811,7 @@ app.post("/api/auth/passkey/verify", async (context) => {
       users.username,
       users.display_name,
       users.password_hash,
+      users.auth_version,
       users.role,
       users.email_verified_at,
       users.date_of_birth,
@@ -12812,6 +13958,7 @@ app.post("/api/auth/password-reset/confirm", async (context) => {
       users.username,
       users.display_name,
       users.password_hash,
+      users.auth_version,
       users.role,
       users.email_verified_at,
       users.date_of_birth,
@@ -12836,18 +13983,83 @@ app.post("/api/auth/password-reset/confirm", async (context) => {
     return context.json({ message: "Reset link is invalid or expired." }, 400);
   }
 
-  await context.env.DB.batch([
+  const claim = `claim_${crypto.randomUUID().replaceAll("-", "")}`;
+  const resetStatements = [
     context.env.DB.prepare(
-      "UPDATE password_reset_tokens SET consumed_at = CURRENT_TIMESTAMP WHERE id = ?"
-    ).bind(row.token_id),
+      `UPDATE password_reset_tokens
+       SET consumed_at = ?
+       WHERE id = ?
+         AND token_hash = ?
+         AND consumed_at IS NULL
+         AND datetime(expires_at) > datetime('now')
+         AND EXISTS (
+           SELECT 1
+           FROM users
+           WHERE users.id = password_reset_tokens.user_id
+             AND users.suspended_at IS NULL
+         )`
+    ).bind(claim, row.token_id, tokenHash),
     context.env.DB.prepare(
       `UPDATE users
        SET password_hash = ?,
+           auth_version = auth_version + 1,
            updated_at = CURRENT_TIMESTAMP
-       WHERE id = ?`
-    ).bind(await hashPassword(parsed.data.newPassword), row.id),
-    context.env.DB.prepare("DELETE FROM auth_sessions WHERE user_id = ?").bind(row.id)
-  ]);
+       WHERE id = ?
+         AND EXISTS (
+           SELECT 1
+           FROM password_reset_tokens
+           WHERE password_reset_tokens.id = ?
+             AND password_reset_tokens.user_id = users.id
+             AND password_reset_tokens.consumed_at = ?
+         )`
+    ).bind(await hashPassword(parsed.data.newPassword), row.id, row.token_id, claim),
+    context.env.DB.prepare(
+      `DELETE FROM auth_sessions
+       WHERE user_id = ?
+         AND EXISTS (
+           SELECT 1
+           FROM password_reset_tokens
+           WHERE password_reset_tokens.id = ?
+             AND password_reset_tokens.user_id = auth_sessions.user_id
+             AND password_reset_tokens.consumed_at = ?
+         )`
+    ).bind(row.id, row.token_id, claim)
+  ];
+  if (row.id === defaultAdminUserId && context.env.ADMIN_BOOTSTRAP_PASSWORD) {
+    resetStatements.push(
+      context.env.DB.prepare(
+        `INSERT INTO platform_settings (key, value, updated_at)
+         SELECT ?, ?, CURRENT_TIMESTAMP
+         WHERE EXISTS (
+           SELECT 1
+           FROM password_reset_tokens
+           WHERE id = ?
+             AND consumed_at = ?
+         )
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           updated_at = CURRENT_TIMESTAMP`
+      ).bind(
+        defaultAdminBootstrapConsumedSettingKey,
+        await defaultAdminBootstrapSecretHash(context.env.ADMIN_BOOTSTRAP_PASSWORD),
+        row.token_id,
+        claim
+      )
+    );
+  }
+  resetStatements.push(
+    context.env.DB.prepare(
+      `UPDATE password_reset_tokens
+       SET consumed_at = CURRENT_TIMESTAMP
+       WHERE id = ?
+         AND consumed_at = ?`
+    ).bind(row.token_id, claim)
+  );
+  const resetResults = await context.env.DB.batch(resetStatements);
+
+  if ((resetResults[0]?.meta.changes ?? 0) === 0) {
+    return context.json({ message: "Reset link is invalid or expired." }, 400);
+  }
 
   await sendSecurityNoticeEmail(context.env, authUserFromRow(row), "Password reset completed", [
     "Your account password was changed using a password reset link.",
@@ -12994,6 +14206,7 @@ app.post("/api/auth/verify-email", async (context) => {
       users.username,
       users.display_name,
       users.password_hash,
+      users.auth_version,
       users.role,
       users.email_verified_at,
       users.date_of_birth,
@@ -13208,176 +14421,6 @@ app.get("/api/analytics/creator", async (context) => {
   });
 });
 
-app.get("/api/analytics/novels", async (context) => {
-  if (!context.env.DB) {
-    return authUnavailable(context);
-  }
-
-  const user = await getCurrentUser(context.env.DB, context.req.raw);
-  if (!user) {
-    return context.json({ message: "Sign in to view novel analytics." }, 401);
-  }
-
-  const rateLimitError = await enforceRateLimit(context, {
-    action: "analytics:novels",
-    userId: user.id,
-    ...rateLimitDefaults.analytics
-  });
-  if (rateLimitError) {
-    return rateLimitError;
-  }
-
-  const [
-    summaryRow,
-    topRows,
-    recentRows,
-    likeRows,
-    bookmarkRows,
-    commentRows
-  ] = await Promise.all([
-    context.env.DB
-      .prepare(
-        `SELECT
-          creators.follower_count AS followers,
-          COUNT(novels.id) AS novels,
-          COALESCE(SUM(CASE
-            WHEN COALESCE(novels.is_draft, 0) = 0 AND novels.deleted_at IS NULL THEN 1
-            ELSE 0
-          END), 0) AS published_novels,
-          COALESCE(SUM(CASE
-            WHEN COALESCE(novels.is_draft, 0) <> 0 AND novels.deleted_at IS NULL THEN 1
-            ELSE 0
-          END), 0) AS draft_novels,
-          COALESCE(SUM(CASE
-            WHEN (novels.mature = 1 OR COALESCE(novels.mature_rating, 'general') <> 'general')
-              AND novels.deleted_at IS NULL THEN 1
-            ELSE 0
-          END), 0) AS mature_novels,
-          COALESCE(SUM(CASE WHEN novels.deleted_at IS NULL THEN novels.view_count ELSE 0 END), 0) AS total_reads,
-          COALESCE(SUM(CASE WHEN novels.deleted_at IS NULL THEN novels.like_count ELSE 0 END), 0) AS likes,
-          COALESCE(SUM(CASE WHEN novels.deleted_at IS NULL THEN novels.bookmark_count ELSE 0 END), 0) AS bookmarks,
-          COALESCE((
-            SELECT COUNT(*)
-            FROM novel_comments
-            JOIN novels AS comment_novels ON comment_novels.id = novel_comments.novel_id
-            WHERE comment_novels.creator_id = creators.id
-              AND novel_comments.deleted_at IS NULL
-              AND comment_novels.deleted_at IS NULL
-          ), 0) AS comments,
-          COALESCE(SUM(CASE WHEN novels.deleted_at IS NULL THEN novels.word_count ELSE 0 END), 0) AS words
-         FROM creators
-         LEFT JOIN novels ON novels.creator_id = creators.id
-         WHERE creators.id = ?
-         GROUP BY creators.id, creators.follower_count`
-      )
-      .bind(user.id)
-      .first<{
-        followers: number | null;
-        novels: number;
-        published_novels: number | null;
-        draft_novels: number | null;
-        mature_novels: number | null;
-        total_reads: number | null;
-        likes: number | null;
-        bookmarks: number | null;
-        comments: number | null;
-        words: number | null;
-      }>(),
-    context.env.DB
-      .prepare(
-        `${novelSelectWith(", 0 AS views_7d")}
-         WHERE novels.creator_id = ?
-           AND novels.deleted_at IS NULL
-         ORDER BY views_7d DESC,
-           COALESCE(novels.view_count, 0) DESC,
-           COALESCE(novels.like_count, 0) DESC,
-           datetime(novels.created_at) DESC
-         LIMIT 8`
-      )
-      .bind(user.id)
-      .all<CreatorNovelAnalyticsRow>(),
-    context.env.DB
-      .prepare(
-        `${novelSelectWith(", 0 AS views_7d")}
-         WHERE novels.creator_id = ?
-           AND novels.deleted_at IS NULL
-         ORDER BY datetime(novels.created_at) DESC
-         LIMIT 8`
-      )
-      .bind(user.id)
-      .all<CreatorNovelAnalyticsRow>(),
-    context.env.DB
-      .prepare(
-        `SELECT substr(novel_likes.created_at, 1, 10) AS day, COUNT(*) AS count
-         FROM novel_likes
-         JOIN novels ON novels.id = novel_likes.novel_id
-         WHERE novels.creator_id = ?
-           AND date(novel_likes.created_at) >= date('now', '-29 days')
-         GROUP BY substr(novel_likes.created_at, 1, 10)`
-      )
-      .bind(user.id)
-      .all<DailyAnalyticsRow>(),
-    context.env.DB
-      .prepare(
-        `SELECT substr(favorite_novels.created_at, 1, 10) AS day, COUNT(*) AS count
-         FROM favorite_novels
-         JOIN novels ON novels.id = favorite_novels.novel_id
-         WHERE novels.creator_id = ?
-           AND date(favorite_novels.created_at) >= date('now', '-29 days')
-         GROUP BY substr(favorite_novels.created_at, 1, 10)`
-      )
-      .bind(user.id)
-      .all<DailyAnalyticsRow>(),
-    context.env.DB
-      .prepare(
-        `SELECT substr(novel_comments.created_at, 1, 10) AS day, COUNT(*) AS count
-         FROM novel_comments
-         JOIN novels ON novels.id = novel_comments.novel_id
-         WHERE novels.creator_id = ?
-           AND novel_comments.deleted_at IS NULL
-           AND date(novel_comments.created_at) >= date('now', '-29 days')
-         GROUP BY substr(novel_comments.created_at, 1, 10)`
-      )
-      .bind(user.id)
-      .all<DailyAnalyticsRow>()
-  ]);
-
-  const likesByDay = dailyCountMap(likeRows.results);
-  const bookmarksByDay = dailyCountMap(bookmarkRows.results);
-  const commentsByDay = dailyCountMap(commentRows.results);
-  const daily = lastUtcDateKeys(30).map((date) => ({
-    date,
-    views: 0,
-    likes: likesByDay.get(date) ?? 0,
-    bookmarks: bookmarksByDay.get(date) ?? 0,
-    comments: commentsByDay.get(date) ?? 0
-  }));
-  const [topNovels, recentNovels] = await Promise.all([
-    analyticsNovelItemsFromRows(context.env.DB, user, topRows.results),
-    analyticsNovelItemsFromRows(context.env.DB, user, recentRows.results)
-  ]);
-
-  return context.json<CreatorNovelAnalyticsResponse>({
-    summary: {
-      novels: summaryRow?.novels ?? 0,
-      publishedNovels: summaryRow?.published_novels ?? 0,
-      draftNovels: summaryRow?.draft_novels ?? 0,
-      matureNovels: summaryRow?.mature_novels ?? 0,
-      followers: summaryRow?.followers ?? 0,
-      totalReads: summaryRow?.total_reads ?? 0,
-      reads7d: 0,
-      reads30d: 0,
-      likes: summaryRow?.likes ?? 0,
-      bookmarks: summaryRow?.bookmarks ?? 0,
-      comments: summaryRow?.comments ?? 0,
-      words: summaryRow?.words ?? 0
-    },
-    daily,
-    topNovels,
-    recentNovels,
-    generatedAt: new Date().toISOString()
-  });
-});
 
 app.get("/api/admin/stats", async (context) => {
   const admin = await requireAdmin(context);
@@ -13730,26 +14773,31 @@ app.post("/api/admin/users/:id/role", async (context) => {
 
   const previousRole = asUserRole(target.role);
   const nextRole = parsed.data.role;
-  if (previousRole === "admin" && nextRole !== "admin") {
-    const adminCount = await admin.db
-      .prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'admin'")
-      .first<{ count: number }>();
-    if ((adminCount?.count ?? 0) <= 1) {
-      return context.json({ message: "At least one administrator is required." }, 400);
-    }
-  }
-
-  await admin.db
+  const roleUpdate = await admin.db
     .prepare(
       `UPDATE users
        SET role = ?,
            suspended_at = CASE WHEN ? IN ('admin', 'moderator') THEN NULL ELSE suspended_at END,
            suspended_reason = CASE WHEN ? IN ('admin', 'moderator') THEN NULL ELSE suspended_reason END,
            updated_at = CURRENT_TIMESTAMP
-       WHERE id = ?`
+       WHERE id = ?
+         AND (
+           role <> 'admin'
+           OR ? = 'admin'
+           OR EXISTS (
+             SELECT 1
+             FROM users AS other_admin
+             WHERE other_admin.role = 'admin'
+               AND other_admin.id <> users.id
+           )
+         )`
     )
-    .bind(nextRole, nextRole, nextRole, id)
+    .bind(nextRole, nextRole, nextRole, id, nextRole)
     .run();
+
+  if ((roleUpdate.meta.changes ?? 0) === 0) {
+    return context.json({ message: "At least one administrator is required." }, 400);
+  }
 
   await createAdminAuditLog(admin.db, admin.user, {
     action: "user.role",
@@ -13991,7 +15039,7 @@ app.post("/api/admin/artworks/:id/review", async (context) => {
     parsed.data.action === "approve" && asArtworkVisibility(artwork.visibility) === "public"
       ? admin.db.prepare(
           `INSERT INTO activity_events (id, actor_user_id, type, artwork_id, message, created_at)
-           SELECT ?, ?, 'publish', ?, ?, CURRENT_TIMESTAMP
+           SELECT ?, ?, 'publish', ?, ?, ${d1IsoNowSql}
            WHERE NOT EXISTS (
              SELECT 1
              FROM activity_events
@@ -14667,119 +15715,6 @@ app.post("/api/admin/artworks/:id/moderation", async (context) => {
   });
 });
 
-app.post("/api/admin/novels/:id/moderation", async (context) => {
-  const admin = await requireStaff(context);
-  if (admin.response) {
-    return admin.response;
-  }
-  const rateLimitError = await enforceRateLimit(context, {
-    action: "admin:novel-moderation",
-    userId: admin.user.id,
-    ...rateLimitDefaults.admin
-  });
-  if (rateLimitError) {
-    return rateLimitError;
-  }
-
-  const parsed = await parseJson(context, novelModerationSchema);
-  if (!parsed.success) {
-    return context.json({ message: "Moderation action is invalid." }, 400);
-  }
-  const csrfError = await validateCsrf(context);
-  if (csrfError) {
-    return csrfError;
-  }
-
-  const id = context.req.param("id");
-  const novel = await admin.db
-    .prepare(
-      `SELECT id, creator_id, title, is_draft
-       FROM novels
-       WHERE id = ?
-         AND deleted_at IS NULL
-       LIMIT 1`
-    )
-    .bind(id)
-    .first<{ id: string; creator_id: string; title: string; is_draft: number | null }>();
-  if (!novel) {
-    return context.json({ message: "Novel not found." }, 404);
-  }
-
-  if (parsed.data.action === "hide") {
-    await admin.db.batch([
-      admin.db.prepare(
-        "UPDATE novels SET is_draft = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
-      ).bind(id),
-      admin.db.prepare("DELETE FROM activity_events WHERE novel_id = ? AND type = 'publish'").bind(id)
-    ]);
-    await createAdminAuditLog(admin.db, admin.user, {
-      action: "novel.hide",
-      targetType: "novel",
-      targetId: id,
-      summary: `Unpublished novel "${novel.title}".`,
-      metadata: {
-        creatorId: novel.creator_id,
-        title: novel.title
-      }
-    });
-    await createNotification(admin.db, {
-      userId: novel.creator_id,
-      actorUserId: admin.user.id,
-      type: "moderation",
-      novelId: id,
-      message: `Your novel "${novel.title}" was unpublished by moderation.`
-    });
-    return context.json<AdminModerationActionResponse>({
-      action: "hide_novel",
-      targetId: id,
-      message: "Novel unpublished from public feeds."
-    });
-  }
-
-  await admin.db.batch([
-    admin.db.prepare(
-      "UPDATE novels SET is_draft = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
-    ).bind(id),
-    admin.db.prepare(
-      `INSERT INTO activity_events (id, actor_user_id, type, novel_id, message, created_at)
-       SELECT ?, ?, 'publish', ?, ?, CURRENT_TIMESTAMP
-       WHERE NOT EXISTS (
-         SELECT 1
-         FROM activity_events
-         WHERE novel_id = ?
-           AND type = 'publish'
-       )`
-    ).bind(
-      `act_${crypto.randomUUID().replaceAll("-", "")}`,
-      novel.creator_id,
-      id,
-      `A novel was restored: "${novel.title}".`,
-      id
-    )
-  ]);
-  await createAdminAuditLog(admin.db, admin.user, {
-    action: "novel.restore",
-    targetType: "novel",
-    targetId: id,
-    summary: `Restored novel "${novel.title}".`,
-    metadata: {
-      creatorId: novel.creator_id,
-      title: novel.title
-    }
-  });
-  await createNotification(admin.db, {
-    userId: novel.creator_id,
-    actorUserId: admin.user.id,
-    type: "moderation",
-    novelId: id,
-    message: `Your novel "${novel.title}" was restored by moderation.`
-  });
-  return context.json<AdminModerationActionResponse>({
-    action: "restore_novel",
-    targetId: id,
-    message: "Novel restored to public feeds."
-  });
-});
 
 app.get("/api/users/:username/profile", async (context) => {
   if (!context.env.DB) {
@@ -14973,194 +15908,6 @@ app.get("/api/users/:username/profile", async (context) => {
   });
 });
 
-app.get("/api/users/:username/novel-profile", async (context) => {
-  if (!context.env.DB) {
-    return context.json({ message: "D1 database is required." }, 503);
-  }
-
-  const username = decodeURIComponent(context.req.param("username")).replace(/^@/, "");
-  const sectionQuery = context.req.query("section");
-  const requestedSection = novelProfileSectionFromQuery(sectionQuery);
-  const requestedCursor = decodeNovelProfileCursor(context.req.query("cursor"), requestedSection);
-  if (requestedCursor === null) {
-    return context.json({ message: "Novel profile cursor is invalid." }, 400);
-  }
-  const viewer = await getCurrentUser(context.env.DB, context.req.raw);
-  const matureAccess = matureAccessFor(context, viewer);
-  const profileUser = await getProfileUser(context.env.DB, username);
-  if (!profileUser || profileUser.suspended_at) {
-    return context.json({ message: "User not found." }, 404);
-  }
-
-  const ownProfile = viewer?.id === profileUser.id;
-  const viewerBlockedProfile = await viewerBlocksUser(context.env.DB, viewer?.id, profileUser.id);
-  const profileBlockedViewer =
-    viewer && !ownProfile ? await viewerBlocksUser(context.env.DB, profileUser.id, viewer.id) : false;
-  if (profileBlockedViewer) {
-    return context.json({ message: "User not found." }, 404);
-  }
-  if (
-    !canViewProfileVisibility(
-      asProfileVisibility(profileUser.profile_visibility),
-      profileUser.id,
-      viewer
-    )
-  ) {
-    return context.json(
-      {
-        message:
-          asProfileVisibility(profileUser.profile_visibility) === "members"
-            ? "Sign in to view this profile."
-            : "This profile is private."
-      },
-      viewer ? 403 : 401
-    );
-  }
-  if (viewerBlockedProfile) {
-    return context.json<NovelProfileResponse>({
-      profile: {
-        ...profileFromRow(profileUser, ownProfile),
-        blocked: true,
-        following: false
-      },
-      novels: [],
-      publicBookmarks: [],
-      privateBookmarks: [],
-      publicReadingLists: [],
-      publicSeries: [],
-      nextCursors: {
-        novels: null,
-        publicBookmarks: null,
-        privateBookmarks: null,
-        publicReadingLists: null,
-        publicSeries: null
-      },
-      stats: {
-        novels: 0,
-        publicBookmarks: 0,
-        privateBookmarks: 0,
-        publicReadingLists: 0,
-        publicSeries: 0,
-        following: 0,
-        totalLikes: 0,
-        totalReads: 0,
-        totalWords: 0
-      },
-      matureAccess
-    });
-  }
-
-  const emptyNovelPage = { novels: [] as Novel[], nextCursor: null as string | null };
-  const emptyReadingListPage = {
-    readingLists: [] as ReadingList[],
-    nextCursor: null as string | null
-  };
-  const emptyNovelSeriesPage = {
-    series: [] as NovelSeries[],
-    nextCursor: null as string | null
-  };
-  const loadAllSections = !sectionQuery;
-  const [
-    novelPage,
-    publicBookmarkPage,
-    privateBookmarkPage,
-    publicReadingListPage,
-    publicSeriesPage,
-    novelStats,
-    publicBookmarkCount,
-    privateBookmarkCount,
-    publicReadingListCount,
-    publicSeriesCount,
-    followingCount
-  ] = await Promise.all([
-    loadAllSections || requestedSection === "novels"
-      ? getNovelPageByCreator(
-          context.env.DB,
-          profileUser.id,
-          viewer,
-          matureAccess,
-          requestedSection === "novels" ? requestedCursor : undefined
-        )
-      : Promise.resolve(emptyNovelPage),
-    loadAllSections || requestedSection === "publicBookmarks"
-      ? getBookmarkedNovelPage(
-          context.env.DB,
-          profileUser.id,
-          "public",
-          viewer,
-          matureAccess,
-          requestedSection === "publicBookmarks" ? requestedCursor : undefined
-        )
-      : Promise.resolve(emptyNovelPage),
-    ownProfile && (loadAllSections || requestedSection === "privateBookmarks")
-      ? getBookmarkedNovelPage(
-          context.env.DB,
-          profileUser.id,
-          "private",
-          viewer,
-          matureAccess,
-          requestedSection === "privateBookmarks" ? requestedCursor : undefined
-        )
-      : Promise.resolve(emptyNovelPage),
-    loadAllSections || requestedSection === "publicReadingLists"
-      ? getPublicReadingListPageByUser(
-          context.env.DB,
-          profileUser.id,
-          requestedSection === "publicReadingLists" ? requestedCursor : undefined
-        )
-      : Promise.resolve(emptyReadingListPage),
-    loadAllSections || requestedSection === "publicSeries"
-      ? getPublicNovelSeriesPageByUser(
-          context.env.DB,
-          profileUser.id,
-          viewer,
-          matureAccess,
-          requestedSection === "publicSeries" ? requestedCursor : undefined
-        )
-      : Promise.resolve(emptyNovelSeriesPage),
-    getNovelStatsForProfile(context.env.DB, profileUser.id, viewer, matureAccess),
-    getBookmarkedNovelCountForProfile(context.env.DB, profileUser.id, "public", viewer, matureAccess),
-    ownProfile
-      ? getBookmarkedNovelCountForProfile(context.env.DB, profileUser.id, "private", viewer, matureAccess)
-      : Promise.resolve(0),
-    getPublicReadingListCountForProfile(context.env.DB, profileUser.id),
-    getPublicNovelSeriesCountForProfile(context.env.DB, profileUser.id, viewer, matureAccess),
-    getFollowingCountForProfile(context.env.DB, profileUser.id)
-  ]);
-  const following = await viewerFollowsCreator(context.env.DB, viewer?.id, profileUser.id);
-
-  return context.json<NovelProfileResponse>({
-    profile: {
-      ...profileFromRow(profileUser, ownProfile),
-      following,
-      blocked: false
-    },
-    novels: novelPage.novels,
-    publicBookmarks: publicBookmarkPage.novels,
-    privateBookmarks: privateBookmarkPage.novels,
-    publicReadingLists: publicReadingListPage.readingLists,
-    publicSeries: publicSeriesPage.series,
-    nextCursors: {
-      novels: novelPage.nextCursor,
-      publicBookmarks: publicBookmarkPage.nextCursor,
-      privateBookmarks: privateBookmarkPage.nextCursor,
-      publicReadingLists: publicReadingListPage.nextCursor,
-      publicSeries: publicSeriesPage.nextCursor
-    },
-    stats: {
-      novels: novelStats?.novels ?? 0,
-      publicBookmarks: publicBookmarkCount,
-      privateBookmarks: privateBookmarkCount,
-      publicReadingLists: publicReadingListCount,
-      publicSeries: publicSeriesCount,
-      following: followingCount,
-      totalLikes: novelStats?.total_likes ?? 0,
-      totalReads: novelStats?.total_reads ?? 0,
-      totalWords: novelStats?.total_words ?? 0
-    },
-    matureAccess
-  });
-});
 
 app.get("/api/users/:username/follows", async (context) => {
   if (!context.env.DB) {
@@ -15272,7 +16019,7 @@ app.post("/api/users/:username/follow", async (context) => {
 
   const username = decodeURIComponent(context.req.param("username")).replace(/^@/, "");
   const profileUser = await getProfileUser(context.env.DB, username);
-  if (!profileUser) {
+  if (!profileUser || profileUser.suspended_at) {
     return context.json({ message: "User not found." }, 404);
   }
   if (profileUser.id === user.id) {
@@ -15292,23 +16039,11 @@ app.post("/api/users/:username/follow", async (context) => {
   }
 
   await ensureCreatorIdentity(context.env.DB, user);
-  await context.env.DB.prepare(
-    `INSERT INTO creators (id, handle, display_name, avatar_url, bio)
-     VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET
-       handle = excluded.handle,
-       display_name = excluded.display_name,
-       avatar_url = excluded.avatar_url,
-       bio = excluded.bio`
-  )
-    .bind(
-      profileUser.id,
-      profileUser.username,
-      profileUser.display_name,
-      profileUser.avatar_url ?? "",
-      profileUser.bio ?? ""
-    )
-    .run();
+  await ensureCreatorIdentity(context.env.DB, {
+    id: profileUser.id,
+    username: profileUser.username,
+    displayName: profileUser.display_name
+  });
 
   const existing = await context.env.DB.prepare(
     `SELECT followed_creator_id
@@ -15560,8 +16295,6 @@ app.put("/api/settings/profile", async (context) => {
     return context.json({ message: "Profile details are invalid." }, 400);
   }
 
-  const existingProfile = await getProfileUser(context.env.DB, user.username);
-
   try {
     await context.env.DB.prepare(
       `UPDATE users
@@ -15570,10 +16303,7 @@ app.put("/api/settings/profile", async (context) => {
     )
       .bind(parsed.data.username, parsed.data.displayName, user.id)
       .run();
-    await ensureCreatorProfile(context.env.DB, user, {
-      ...parsed.data,
-      avatarUrl: existingProfile?.avatar_url ?? ""
-    });
+    await ensureCreatorProfile(context.env.DB, user, parsed.data);
     await reindexCreatorSearchIndex(context.env.DB, user.id);
   } catch (error) {
     if (isUniqueConstraintError(error)) {
@@ -15624,6 +16354,14 @@ app.post("/api/settings/profile/avatar", async (context) => {
     return csrfError;
   }
 
+  const requestSizeError = multipartRequestSizeError(
+    context,
+    maxAvatarUploadBytes,
+    "Profile picture uploads must be 4 MB or smaller."
+  );
+  if (requestSizeError) {
+    return requestSizeError;
+  }
   const body = await context.req.parseBody({ all: true });
   const files = normalizeUploadFiles(body.avatar ?? body.file ?? body.files);
   if (files.length !== 1) {
@@ -15648,37 +16386,103 @@ app.post("/api/settings/profile/avatar", async (context) => {
   }
 
   const previousProfile = await getProfileUser(db, user.username);
+  const previousAvatarUrl = previousProfile?.avatar_url ?? "";
   const previousKey = mediaKeyFromUrl(previousProfile?.avatar_url ?? "");
   const objectKey = `profiles/${user.id}/avatar-${crypto.randomUUID().replaceAll("-", "")}.${extension}`;
   const objectUrl = `/media/${objectKey}`;
-  await context.env.ARTWORKS.put(objectKey, bytes, {
-    httpMetadata: {
-      contentType: metadata.contentType
-    },
-    customMetadata: {
-      userId: user.id,
-      width: String(metadata.width),
-      height: String(metadata.height)
-    }
-  });
+  await queueMediaCleanupJobs(db, [objectKey], mediaCleanupIntentDelaySeconds);
+  try {
+    await context.env.ARTWORKS.put(objectKey, bytes, {
+      httpMetadata: {
+        contentType: metadata.contentType
+      },
+      customMetadata: {
+        userId: user.id,
+        width: String(metadata.width),
+        height: String(metadata.height)
+      }
+    });
+  } catch (error) {
+    await expediteMediaCleanupJobs(db, [objectKey]).catch(() => undefined);
+    await deleteQueuedMediaKeys(db, context.env.ARTWORKS, [objectKey]);
+    throw error;
+  }
 
-  await ensureCreatorProfile(db, user, {
-    username: user.username,
-    displayName: user.displayName,
-    avatarUrl: objectUrl,
-    websiteUrl: previousProfile?.website_url ?? "",
-    bio: previousProfile?.bio ?? ""
-  });
-  await reindexCreatorSearchIndex(db, user.id);
-
-  if (
+  const replacedProfileKeys =
     previousKey &&
     previousKey !== objectKey &&
     previousKey.startsWith(`profiles/${user.id}/`)
-  ) {
-    context.env.ARTWORKS.delete(previousKey).catch((error) => {
-      console.warn("Unable to delete replaced profile picture", error);
-    });
+      ? [previousKey]
+      : [];
+  const avatarStatements = [
+    db
+      .prepare(
+        `INSERT INTO creators (id, handle, display_name, avatar_url, bio, website_url)
+         SELECT ?, ?, ?, ?, ?, ?
+         WHERE ${activeMediaCleanupIntentsSql(1)}
+         ON CONFLICT(id) DO UPDATE SET
+           handle = excluded.handle,
+           display_name = excluded.display_name,
+           avatar_url = excluded.avatar_url,
+           bio = excluded.bio,
+           website_url = excluded.website_url
+         WHERE creators.avatar_url = ?`
+      )
+      .bind(
+        user.id,
+        user.username,
+        user.displayName,
+        objectUrl,
+        previousProfile?.bio ?? "",
+        previousProfile?.website_url ?? "",
+        objectKey,
+        1,
+        previousAvatarUrl
+      ),
+    ...replacedProfileKeys.map((key) =>
+      db
+        .prepare(
+          `INSERT INTO media_cleanup_jobs
+            (object_key, not_before, attempts, last_error, created_at, updated_at)
+           SELECT ?, ${d1IsoNowSql}, 0, NULL, ${d1IsoNowSql}, ${d1IsoNowSql}
+           WHERE EXISTS (
+             SELECT 1 FROM creators WHERE id = ? AND avatar_url = ?
+           )
+           ON CONFLICT(object_key) DO UPDATE SET
+             not_before = ${d1IsoNowSql},
+             updated_at = ${d1IsoNowSql}`
+        )
+        .bind(key, user.id, objectUrl)
+    ),
+    db
+      .prepare(
+        `DELETE FROM media_cleanup_jobs
+         WHERE object_key = ?
+           AND EXISTS (
+             SELECT 1 FROM creators WHERE id = ? AND avatar_url = ?
+           )`
+      )
+      .bind(objectKey, user.id, objectUrl)
+  ];
+  let avatarResults: D1Result[];
+  try {
+    avatarResults = await db.batch(avatarStatements);
+  } catch (error) {
+    await expediteMediaCleanupJobs(db, [objectKey]).catch(() => undefined);
+    throw error;
+  }
+  if ((avatarResults[0]?.meta.changes ?? 0) === 0) {
+    await expediteMediaCleanupJobs(db, [objectKey]).catch(() => undefined);
+    await deleteQueuedMediaKeys(db, context.env.ARTWORKS, [objectKey]);
+    return context.json({ message: "Profile picture changed during upload. Try again." }, 409);
+  }
+  try {
+    await reindexCreatorSearchIndex(db, user.id);
+  } catch (error) {
+    console.warn("Unable to reindex creator after profile picture update", error);
+  }
+  if (replacedProfileKeys.length > 0) {
+    await deleteQueuedMediaKeys(db, context.env.ARTWORKS, replacedProfileKeys);
   }
 
   const updated = await getProfileUser(db, user.username);
@@ -15967,44 +16771,6 @@ app.get(securityApprovalPath, async (context) => {
     );
   }
 
-  const db = context.env.DB;
-  const payload = securityApprovalPayload(approval.payload_json);
-  const consume = () =>
-    db.prepare(
-      "UPDATE security_approval_tokens SET consumed_at = CURRENT_TIMESTAMP WHERE id = ?"
-    )
-      .bind(approval.id)
-      .run();
-
-  if (approval.action === "totp_start" || approval.action === "passkey_add") {
-    return context.redirect(
-      appendSecurityApprovalParams(approval.return_to, {
-        securityApprovalToken: token,
-        securityApprovalAction: approval.action
-      }),
-      302
-    );
-  }
-
-  if (approval.action === "discord_link") {
-    await consume();
-    const state = randomToken(32);
-    context.header(
-      "Set-Cookie",
-      discordOauthStateCookie(
-        context,
-        encodeDiscordOauthState({
-          state,
-          returnTo: approval.return_to,
-          mode: "link",
-          userId: user.id
-        })
-      ),
-      { append: true }
-    );
-    return context.redirect(discordAuthorizeUrl(context, state).toString(), 302);
-  }
-
   if (approval.action === "email_mfa_enable" && !user.email_verified_at) {
     return context.redirect(
       appendSecurityApprovalParams(approval.return_to, {
@@ -16014,42 +16780,25 @@ app.get(securityApprovalPath, async (context) => {
       302
     );
   }
-
-  if (approval.action === "email_mfa_enable") {
-    await db.prepare(
-      "INSERT OR IGNORE INTO user_email_mfa_settings (user_id) VALUES (?)"
-    )
-      .bind(user.id)
-      .run();
-  } else if (approval.action === "email_mfa_disable") {
-    await db.prepare("DELETE FROM user_email_mfa_settings WHERE user_id = ?")
-      .bind(user.id)
-      .run();
-  } else if (approval.action === "totp_disable") {
-    await db.prepare("DELETE FROM user_totp_credentials WHERE user_id = ?")
-      .bind(user.id)
-      .run();
-  } else if (approval.action === "passkey_delete") {
-    const passkeyId = typeof payload.passkeyId === "string" ? payload.passkeyId : "";
-    if (!passkeyId) {
-      return context.redirect(
-        appendSecurityApprovalParams(approval.return_to, {
-          securityApprovalStatus: "error",
-          securityApprovalMessage: "Passkey approval is invalid."
-        }),
-        302
-      );
-    }
-    await db.prepare("DELETE FROM user_passkeys WHERE id = ? AND user_id = ?")
-      .bind(passkeyId, user.id)
-      .run();
+  const approvalPayload = securityApprovalPayload(approval.payload_json);
+  const passkeyId =
+    approval.action === "passkey_delete" && typeof approvalPayload.passkeyId === "string"
+      ? approvalPayload.passkeyId
+      : "";
+  if (approval.action === "passkey_delete" && !passkeyId) {
+    return context.redirect(
+      appendSecurityApprovalParams(approval.return_to, {
+        securityApprovalStatus: "error",
+        securityApprovalMessage: "Passkey approval is invalid."
+      }),
+      302
+    );
   }
-
-  await consume();
   return context.redirect(
     appendSecurityApprovalParams(approval.return_to, {
-      securityApprovalStatus: "approved",
-      securityApprovalMessage: securityApprovalSuccessMessage(approval.action)
+      securityApprovalToken: token,
+      securityApprovalAction: approval.action,
+      ...(passkeyId ? { securityApprovalPasskeyId: passkeyId } : {})
     }),
     302
   );
@@ -16079,6 +16828,9 @@ app.post("/api/settings/security/totp/start", async (context) => {
   if (!parsed.success) {
     return context.json({ message: "Authenticator setup approval is invalid." }, 400);
   }
+  if (mfaEncryptionSecrets(context.env).length === 0) {
+    return context.json({ message: "Authenticator setup is temporarily unavailable." }, 503);
+  }
   const approvalResult = await consumeSecurityApproval(
     context.env.DB,
     user.id,
@@ -16099,6 +16851,7 @@ app.post("/api/settings/security/totp/start", async (context) => {
   }
 
   const secret = generateTotpSecret();
+  const encryptedSecret = await encryptTotpSecret(context.env, user.id, secret);
   await context.env.DB.prepare(
     `INSERT INTO user_totp_credentials (user_id, secret_base32, enabled_at)
      VALUES (?, ?, NULL)
@@ -16107,9 +16860,9 @@ app.post("/api/settings/security/totp/start", async (context) => {
        enabled_at = NULL,
        updated_at = CURRENT_TIMESTAMP`
   )
-    .bind(user.id, secret)
+    .bind(user.id, encryptedSecret)
     .run();
-  const issuer = context.env.PUBLIC_APP_NAME;
+  const issuer = publicAppName(context.env);
   const label = `${issuer}:${user.email}`;
   const otpauthUrl = `otpauth://totp/${encodeURIComponent(label)}?secret=${encodeURIComponent(
     secret
@@ -16151,17 +16904,35 @@ app.post("/api/settings/security/totp/confirm", async (context) => {
   )
     .bind(user.id)
     .first<TotpCredentialRow>();
-  if (!credential || !(await verifyTotpCode(credential.secret_base32, parsed.data.code))) {
+  if (!credential) {
     return context.json({ message: "Authenticator code is incorrect." }, 403);
   }
-  await context.env.DB.prepare(
+  let decrypted: { secretBase32: string; needsRotation: boolean };
+  try {
+    decrypted = await decryptTotpSecret(context.env, user.id, credential.secret_base32);
+  } catch (error) {
+    console.error("Unable to decrypt TOTP setup credential", error);
+    return context.json({ message: "Authenticator verification is temporarily unavailable." }, 503);
+  }
+  if (!(await verifyTotpCode(decrypted.secretBase32, parsed.data.code))) {
+    return context.json({ message: "Authenticator code is incorrect." }, 403);
+  }
+  const storedSecret = decrypted.needsRotation
+    ? await encryptTotpSecret(context.env, user.id, decrypted.secretBase32)
+    : credential.secret_base32;
+  const enabledResult = await context.env.DB.prepare(
     `UPDATE user_totp_credentials
-     SET enabled_at = COALESCE(enabled_at, CURRENT_TIMESTAMP),
+     SET secret_base32 = ?,
+         enabled_at = COALESCE(enabled_at, CURRENT_TIMESTAMP),
          updated_at = CURRENT_TIMESTAMP
-     WHERE user_id = ?`
+     WHERE user_id = ?
+       AND secret_base32 = ?`
   )
-    .bind(user.id)
+    .bind(storedSecret, user.id, credential.secret_base32)
     .run();
+  if ((enabledResult.meta.changes ?? 0) === 0) {
+    return context.json({ message: "Authenticator setup changed. Start again." }, 409);
+  }
   return context.json<SecuritySettingsResponse>({
     ...(await getSecuritySettings(context.env.DB, user.id, context.env)),
     message: "Authenticator app enabled."
@@ -16315,7 +17086,7 @@ app.post("/api/settings/security/passkeys/options", async (context) => {
       challenge,
       rp: {
         id: rpId,
-        name: context.env.PUBLIC_APP_NAME
+        name: publicAppName(context.env)
       },
       user: {
         id: toBase64Url(textEncoder.encode(user.id)),
@@ -16837,19 +17608,75 @@ app.put("/api/settings/password", async (context) => {
   const sessionToken = getCookie(context.req.raw, sessionCookieName);
   const sessionHash = sessionToken ? await sha256(sessionToken) : "";
   const newHash = await hashPassword(parsed.data.newPassword);
-  await context.env.DB.batch([
+  const newAuthVersion = row.auth_version + 1;
+  const passwordChangeStatements = [
     context.env.DB.prepare(
       `UPDATE users
        SET password_hash = ?,
+           auth_version = ?,
            updated_at = CURRENT_TIMESTAMP
-       WHERE id = ?`
-    ).bind(newHash, user.id),
+       WHERE id = ?
+         AND auth_version = ?`
+    ).bind(newHash, newAuthVersion, user.id, row.auth_version),
+    context.env.DB.prepare(
+      `UPDATE auth_sessions
+       SET auth_version = ?
+       WHERE user_id = ?
+         AND session_hash = ?
+         AND auth_version = ?
+         AND EXISTS (
+           SELECT 1
+           FROM users
+           WHERE users.id = auth_sessions.user_id
+             AND users.auth_version = ?
+             AND users.password_hash = ?
+         )`
+    ).bind(
+      newAuthVersion,
+      user.id,
+      sessionHash,
+      row.auth_version,
+      newAuthVersion,
+      newHash
+    ),
     context.env.DB.prepare(
       `DELETE FROM auth_sessions
        WHERE user_id = ?
-         AND session_hash <> ?`
-    ).bind(user.id, sessionHash)
-  ]);
+         AND session_hash <> ?
+         AND EXISTS (
+           SELECT 1
+           FROM users
+           WHERE users.id = auth_sessions.user_id
+             AND users.auth_version = ?
+             AND users.password_hash = ?
+         )`
+    ).bind(user.id, sessionHash, newAuthVersion, newHash)
+  ];
+  const bootstrapConsumptionStatement = await defaultAdminBootstrapConsumptionStatement(
+    context.env.DB,
+    context.env,
+    user.id
+  );
+  if (bootstrapConsumptionStatement) {
+    passwordChangeStatements.push(bootstrapConsumptionStatement);
+  }
+  const passwordChangeResults = await context.env.DB.batch(passwordChangeStatements);
+  if ((passwordChangeResults[0]?.meta.changes ?? 0) !== 1) {
+    context.header("Set-Cookie", clearSessionCookie(context), { append: true });
+    context.header("Set-Cookie", clearCsrfCookie(context), { append: true });
+    return context.json(
+      { message: "Password changed in another request. Sign in again and retry." },
+      409
+    );
+  }
+  if ((passwordChangeResults[1]?.meta.changes ?? 0) !== 1) {
+    context.header("Set-Cookie", clearSessionCookie(context), { append: true });
+    context.header("Set-Cookie", clearCsrfCookie(context), { append: true });
+    return context.json(
+      { message: "Password changed. Sign in again with your new password." },
+      409
+    );
+  }
 
   const csrfToken = sessionToken ? await issueCsrfToken(context, sessionToken) : "";
   return context.json<PasswordChangeResponse>({
@@ -16989,6 +17816,7 @@ app.post("/api/settings/email/confirm", async (context) => {
       users.username,
       users.display_name,
       users.password_hash,
+      users.auth_version,
       users.role,
       users.email_verified_at,
       users.date_of_birth,
@@ -17251,10 +18079,25 @@ app.delete("/api/settings/sessions/:id", async (context) => {
 app.get("/api/health", (context) =>
   context.json({
     ok: true,
-    app: context.env.PUBLIC_APP_NAME,
+    app: publicAppName(context.env),
     storage: {
+      assets: Boolean(context.env.ASSETS),
       d1: Boolean(context.env.DB),
       r2: Boolean(context.env.ARTWORKS)
+    },
+    configuration: {
+      appUrl: Boolean(publicAppUrl(context.env)),
+      turnstileSiteKey: Boolean(
+        publicTurnstileSiteKey(context.env) &&
+          !isTurnstileTestKey(publicTurnstileSiteKey(context.env))
+      ),
+      turnstileSecret: Boolean(
+        context.env.TURNSTILE_SECRET_KEY &&
+          !hasPlaceholderValue(context.env.TURNSTILE_SECRET_KEY) &&
+          !isTurnstileTestKey(context.env.TURNSTILE_SECRET_KEY)
+      ),
+      mfaEncryption: Boolean(context.env.MFA_ENCRYPTION_KEY?.trim()),
+      emailSender: Boolean(validEmailSender(context.env))
     }
   })
 );
@@ -17333,6 +18176,7 @@ app.get("/api/gallery", async (context) => {
 
   return context.json<GalleryResponse>({
     artworks,
+    metadataIncluded: true,
     creators,
     tags: tagCounts(allArtworks),
     nextCursor: nextOffset < filteredArtworks.length ? String(nextOffset) : null,
@@ -17358,1463 +18202,14 @@ app.get("/api/rankings", async (context) => {
   );
   const viewer = await getCurrentUser(context.env.DB, context.req.raw);
   const matureAccess = matureAccessFor(context, viewer);
-  const d1Gallery = await maybeGetD1Gallery(context.env.DB, viewer);
-  const artworks = filterMatureArtworks(d1Gallery?.artworks ?? [], matureAccess);
 
   return context.json<RankingResponse>({
     period,
-    rankings: await getRankingItems(context.env.DB, artworks, period, limit),
+    rankings: await getRankingItems(context.env.DB, viewer, matureAccess, period, limit),
     matureAccess
   });
 });
 
-app.get("/api/novels", async (context) => {
-  const search = context.req.query("q") ?? "";
-  const tag = context.req.query("tag") ?? "";
-  const rating = asMatureFilter(context.req.query("rating") ?? null);
-  const sort = asNovelSortMode(context.req.query("sort"));
-  const limit = Math.min(
-    60,
-    Math.max(6, Number.parseInt(context.req.query("limit") ?? "24", 10) || 24)
-  );
-  const viewer = context.env.DB ? await getCurrentUser(context.env.DB, context.req.raw) : undefined;
-  const matureAccess = matureAccessFor(context, viewer);
-
-  if (context.env.DB) {
-    try {
-      const [novels, creators] = await Promise.all([
-        getD1Novels(
-          context.env.DB,
-          viewer,
-          matureAccess,
-          search,
-          tag,
-          rating,
-          limit,
-          sort
-        ),
-        getD1NovelCreators(context.env.DB, viewer, matureAccess)
-      ]);
-      return context.json<NovelListResponse>({
-        novels,
-        featuredNovel: novels[0] ?? null,
-        tags: novelTagCounts(novels),
-        creators,
-        totalCount: novels.length,
-        source: "d1",
-        matureAccess
-      });
-    } catch (error) {
-      if (!isMissingTableError(error, ["novels"])) {
-        console.warn("Unable to read novels from D1", error);
-      }
-    }
-  }
-
-  const novels = filterNovels(fallbackNovels, matureAccess, search, tag, rating, sort).slice(0, limit);
-  return context.json<NovelListResponse>({
-    novels,
-    featuredNovel: novels[0] ?? null,
-    tags: novelTagCounts(novels),
-    creators: [
-      ...new Map(novels.map((novel) => [novel.creator.id, novel.creator])).values()
-    ],
-    totalCount: novels.length,
-    source: "fallback",
-    matureAccess
-  });
-});
-
-app.get("/api/novels/feed", async (context) => {
-  if (!context.env.DB) {
-    return context.json<NovelListResponse>({
-      novels: [],
-      featuredNovel: null,
-      tags: [],
-      creators: [],
-      totalCount: 0,
-      source: "d1",
-      matureAccess: matureAccessFor(context, undefined)
-    });
-  }
-  const user = await getCurrentUser(context.env.DB, context.req.raw);
-  if (!user) {
-    return context.json({ message: "Sign in to view followed novels." }, 401);
-  }
-  const matureAccess = matureAccessFor(context, user);
-  const limit = Math.min(
-    60,
-    Math.max(6, Number.parseInt(context.req.query("limit") ?? "24", 10) || 24)
-  );
-  const novels = await getNovelFeedFromD1(context.env.DB, user, matureAccess, limit);
-  return context.json<NovelListResponse>({
-    novels,
-    featuredNovel: novels[0] ?? null,
-    tags: novelTagCounts(novels),
-    creators: [
-      ...new Map(novels.map((novel) => [novel.creator.id, novel.creator])).values()
-    ],
-    totalCount: novels.length,
-    source: "d1",
-    matureAccess
-  });
-});
-
-app.get("/api/novels/user/:user_id", async (context) => {
-  if (!context.env.DB) {
-    return context.json<NovelListResponse>({
-      novels: [],
-      featuredNovel: null,
-      tags: [],
-      creators: [],
-      totalCount: 0,
-      source: "d1",
-      matureAccess: matureAccessFor(context, undefined)
-    });
-  }
-  const userId = context.req.param("user_id");
-  const viewer = await getCurrentUser(context.env.DB, context.req.raw);
-  const matureAccess = matureAccessFor(context, viewer);
-  const limit = Math.min(
-    60,
-    Math.max(6, Number.parseInt(context.req.query("limit") ?? "24", 10) || 24)
-  );
-  const novels = await getUserNovelsFromD1(context.env.DB, userId, viewer, matureAccess, limit);
-  return context.json<NovelListResponse>({
-    novels,
-    featuredNovel: novels[0] ?? null,
-    tags: novelTagCounts(novels),
-    creators: [
-      ...new Map(novels.map((novel) => [novel.creator.id, novel.creator])).values()
-    ],
-    totalCount: novels.length,
-    source: "d1",
-    matureAccess
-	  });
-	});
-
-app.get("/api/novels/rankings", async (context) => {
-  if (!context.env.DB) {
-    return context.json<NovelRankingResponse>({
-      period: asRankingPeriod(context.req.query("period")),
-      rankings: [],
-      matureAccess: matureAccessFor(context, undefined)
-    });
-  }
-  const period = asRankingPeriod(context.req.query("period"));
-  const limit = Math.min(
-    50,
-    Math.max(5, Number.parseInt(context.req.query("limit") ?? "10", 10) || 10)
-  );
-  const viewer = await getCurrentUser(context.env.DB, context.req.raw);
-  const matureAccess = matureAccessFor(context, viewer);
-  return context.json<NovelRankingResponse>({
-    period,
-    rankings: await getNovelRankingItems(context.env.DB, viewer, matureAccess, period, limit),
-    matureAccess
-  });
-});
-
-app.get("/api/novels/reading-progress", async (context) => {
-  if (!context.env.DB) {
-    return authUnavailable(context);
-  }
-  const user = await getCurrentUser(context.env.DB, context.req.raw);
-  if (!user) {
-    return context.json({ message: "Sign in to resume reading." }, 401);
-  }
-  const limit = Math.min(
-    20,
-    Math.max(3, Number.parseInt(context.req.query("limit") ?? "6", 10) || 6)
-  );
-  const matureAccess = matureAccessFor(context, user);
-  return context.json<ReadingProgressResponse>({
-    progress: await getReadingProgressList(context.env.DB, user, matureAccess, limit),
-    matureAccess
-  });
-});
-
-app.put("/api/novels/:id/progress", async (context) => {
-  if (!context.env.DB) {
-    return authUnavailable(context);
-  }
-  const user = await getCurrentUser(context.env.DB, context.req.raw);
-  if (!user) {
-    return context.json({ message: "Sign in to save reading progress." }, 401);
-  }
-  const csrfError = await validateCsrf(context);
-  if (csrfError) {
-    return csrfError;
-  }
-  const parsed = await parseJson(
-    context,
-    z.object({
-      lastPosition: z.number().int().min(0).max(500000).optional(),
-      scrollPercent: z.number().min(0).max(100).optional()
-    })
-  );
-  if (!parsed.success) {
-    return context.json({ message: "Reading progress is invalid." }, 400);
-  }
-  const id = context.req.param("id");
-  const matureAccess = matureAccessFor(context, user);
-  const detail = await getNovelFromD1(context.env.DB, id, user, matureAccess, false);
-  if (!detail) {
-    return context.json({ message: "Novel not found." }, 404);
-  }
-  const lastPosition = Math.max(0, Math.floor(parsed.data.lastPosition ?? 0));
-  const scrollPercent = Math.max(0, Math.min(100, parsed.data.scrollPercent ?? 0));
-  await context.env.DB.prepare(
-    `INSERT INTO reading_progress (user_id, novel_id, last_position, scroll_percent, updated_at)
-     VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-     ON CONFLICT(user_id, novel_id) DO UPDATE SET
-       last_position = excluded.last_position,
-       scroll_percent = excluded.scroll_percent,
-       updated_at = CURRENT_TIMESTAMP`
-  )
-    .bind(user.id, id, lastPosition, scrollPercent)
-    .run();
-  const row = await context.env.DB.prepare(
-    `SELECT novel_id, last_position, scroll_percent, updated_at
-     FROM reading_progress
-     WHERE user_id = ? AND novel_id = ?
-     LIMIT 1`
-  )
-    .bind(user.id, id)
-    .first<ReadingProgressRow>();
-  if (!row) {
-    return context.json({ message: "Reading progress could not be saved." }, 500);
-  }
-  return context.json<ReadingProgressUpdateResponse>({
-    progress: readingProgressFromRow(row, detail.novel),
-    message: "Reading progress saved."
-  });
-});
-
-app.post("/api/novels", async (context) => {
-  if (!context.env.DB) {
-    return context.json({ message: "D1 database is required." }, 503);
-  }
-  const user = await getCurrentUser(context.env.DB, context.req.raw);
-  if (!user) {
-    return context.json({ message: "Sign in to publish novels." }, 401);
-  }
-  if (!user.emailVerified) {
-    return context.json({ message: "Verify your email before publishing novels." }, 403);
-  }
-  const rateLimitError = await enforceRateLimit(context, {
-    action: "novels:create",
-    userId: user.id,
-    ...rateLimitDefaults.uploads
-  });
-  if (rateLimitError) {
-    return rateLimitError;
-  }
-  const csrfError = await validateCsrf(context);
-  if (csrfError) {
-    return csrfError;
-  }
-  const parsed = await parseJson(context, novelCreateSchema);
-  if (!parsed.success) {
-    return context.json({ message: "Novel details are invalid." }, 400);
-  }
-  const turnstile = await verifyTurnstile(context, parsed.data.turnstileToken, "upload");
-  if (!turnstile.ok) {
-    return context.json({ message: turnstile.message }, 403);
-  }
-  const matureAccess = matureAccessFor(context, user);
-  if (parsed.data.matureRating !== "general" && !matureAccess.allowed) {
-    return context.json({ message: "Verify your age before publishing mature novels." }, 403);
-  }
-  let created: Awaited<ReturnType<typeof createNovelInD1>>;
-  try {
-    created = await createNovelInD1(context.env.DB, user, matureAccess, parsed.data);
-  } catch (error) {
-    return context.json(
-      { message: error instanceof Error ? error.message : "Novel could not be created." },
-      400
-    );
-  }
-  return context.json<NovelMutationResponse>(
-    {
-      novel: created.novel,
-      message: created.isDraft ? "Draft saved." : "Novel published."
-    },
-    201
-  );
-});
-
-app.post("/api/novels/import", async (context) => {
-  if (!context.env.DB) {
-    return context.json({ message: "D1 database is required." }, 503);
-  }
-  const user = await getCurrentUser(context.env.DB, context.req.raw);
-  if (!user) {
-    return context.json({ message: "Sign in to import novels." }, 401);
-  }
-  if (!user.emailVerified) {
-    return context.json({ message: "Verify your email before importing novels." }, 403);
-  }
-  const rateLimitError = await enforceRateLimit(context, {
-    action: "novels:import",
-    userId: user.id,
-    ...rateLimitDefaults.uploads
-  });
-  if (rateLimitError) {
-    return rateLimitError;
-  }
-  const csrfError = await validateCsrf(context);
-  if (csrfError) {
-    return csrfError;
-  }
-  const body = await context.req.parseBody({ all: true });
-  const files = normalizeUploadFiles(body.file ?? body.files);
-  const parsed = novelImportFormSchema.safeParse({
-    title: body.title,
-    tags: body.tags,
-    matureRating: body.matureRating,
-    visibility: body.visibility,
-    coverColor: body.coverColor,
-    turnstileToken: body.turnstileToken
-  });
-  if (!parsed.success) {
-    return context.json({ message: "Import metadata is invalid." }, 400);
-  }
-  const turnstile = await verifyTurnstile(context, parsed.data.turnstileToken, "upload");
-  if (!turnstile.ok) {
-    return context.json({ message: turnstile.message }, 403);
-  }
-  const matureAccess = matureAccessFor(context, user);
-  if (parsed.data.matureRating !== "general" && !matureAccess.allowed) {
-    return context.json({ message: "Verify your age before importing mature novels." }, 403);
-  }
-  const file = files[0];
-  if (!file) {
-    return context.json({ message: "Choose a TXT, Markdown, or EPUB file." }, 400);
-  }
-  const fileName = file.name.toLowerCase();
-  const allowed =
-    fileName.endsWith(".txt") ||
-    fileName.endsWith(".md") ||
-    fileName.endsWith(".markdown") ||
-    fileName.endsWith(".epub") ||
-    file.type === "text/plain" ||
-    file.type === "text/markdown" ||
-    file.type === "application/epub+zip";
-  if (!allowed) {
-    return context.json({ message: "Novel imports support TXT, Markdown, and EPUB files." }, 415);
-  }
-  let content: string;
-  try {
-    content = await textFromImportedNovelFile(file);
-  } catch (error) {
-    return context.json(
-      { message: error instanceof Error ? error.message : "Import file could not be read." },
-      400
-    );
-  }
-  if (!content) {
-    return context.json({ message: "Import file did not contain readable text." }, 400);
-  }
-  if (content.length > novelContentMaxLength) {
-    return context.json({ message: "Imported novel text must be 500,000 characters or fewer." }, 413);
-  }
-  const contentFormat: NovelContentFormat =
-    fileName.endsWith(".md") || fileName.endsWith(".markdown") ? "markdown" : "plain";
-  let created: Awaited<ReturnType<typeof createNovelInD1>>;
-  try {
-    created = await createNovelInD1(context.env.DB, user, matureAccess, {
-      title: parsed.data.title || importedNovelTitle(file.name),
-      content,
-      description: excerptFromBody(content),
-      tags: parsed.data.tags,
-      matureRating: parsed.data.matureRating,
-      visibility: parsed.data.visibility,
-      isDraft: true,
-      coverColor: parsed.data.coverColor,
-      coverImageUrl: null,
-      seriesId: null,
-      chapterNumber: null,
-      contentFormat
-    });
-  } catch (error) {
-    return context.json(
-      { message: error instanceof Error ? error.message : "Imported novel could not be saved." },
-      400
-    );
-  }
-  return context.json<NovelImportResponse>(
-    {
-      novel: created.novel,
-      message: "Novel imported as a draft."
-    },
-    201
-  );
-});
-
-app.get("/api/novels/:id/export", async (context) => {
-  if (!context.env.DB) {
-    return context.json({ message: "D1 database is required." }, 503);
-  }
-  const format = novelExportFormatSchema.catch("markdown").parse(context.req.query("format"));
-  const viewer = await getCurrentUser(context.env.DB, context.req.raw);
-  const matureAccess = matureAccessFor(context, viewer);
-  const detail = await getNovelFromD1(
-    context.env.DB,
-    context.req.param("id"),
-    viewer,
-    matureAccess,
-    false
-  );
-  if (!detail) {
-    return context.json({ message: "Novel not found." }, 404);
-  }
-  const exported = novelExportBody(detail.novel, format);
-  const filename = `${sanitizeExportFilename(detail.novel.title)}.${exported.extension}`;
-  return new Response(exported.body, {
-    headers: {
-      "content-type": exported.contentType,
-      "content-disposition": `attachment; filename="${escapeHeader(filename)}"`
-    }
-  });
-});
-
-app.post("/api/novels/:id/report", async (context) => {
-  if (!context.env.DB) {
-    return context.json({ message: "D1 database is required." }, 503);
-  }
-  const user = await getCurrentUser(context.env.DB, context.req.raw);
-  if (!user) {
-    return context.json({ message: "Sign in to report novels." }, 401);
-  }
-  const rateLimitError = await enforceRateLimit(context, {
-    action: "reports:novel",
-    userId: user.id,
-    ...rateLimitDefaults.reports
-  });
-  if (rateLimitError) {
-    return rateLimitError;
-  }
-  const csrfError = await validateCsrf(context);
-  if (csrfError) {
-    return csrfError;
-  }
-  const parsed = await parseJson(context, protectedReportSchema);
-  if (!parsed.success) {
-    return context.json({ message: "Report details are invalid." }, 400);
-  }
-  const turnstile = await verifyTurnstile(context, parsed.data.turnstileToken, "report");
-  if (!turnstile.ok) {
-    return context.json({ message: turnstile.message }, 403);
-  }
-
-  const detail = await getNovelFromD1(
-    context.env.DB,
-    context.req.param("id"),
-    user,
-    matureAccessFor(context, user),
-    false
-  );
-  if (!detail) {
-    return context.json({ message: "Novel not found." }, 404);
-  }
-  if (detail.novel.creator.id === user.id) {
-    return context.json({ message: "You cannot report your own novel." }, 400);
-  }
-
-  const reportId = `rpt_${crypto.randomUUID().replaceAll("-", "")}`;
-  await context.env.DB.prepare(
-    `INSERT INTO moderation_reports
-      (id, reporter_user_id, target_type, target_id, reason, details)
-     VALUES (?, ?, 'novel', ?, ?, ?)`
-  )
-    .bind(reportId, user.id, detail.novel.id, parsed.data.reason, parsed.data.details)
-    .run();
-
-  return context.json<ReportResponse>(
-    {
-      report: {
-        id: reportId,
-        targetType: "novel",
-        targetId: detail.novel.id,
-        targetLabel: detail.novel.title,
-        reporter: user.displayName,
-        reason: parsed.data.reason,
-        details: parsed.data.details,
-        status: "open",
-        createdAt: new Date().toISOString(),
-        resolvedAt: null
-      },
-      message: "Novel report submitted."
-    },
-    201
-  );
-});
-
-app.get("/api/novels/:id", async (context) => {
-  const id = context.req.param("id");
-  const viewer = context.env.DB ? await getCurrentUser(context.env.DB, context.req.raw) : undefined;
-  const matureAccess = matureAccessFor(context, viewer);
-
-  if (context.env.DB) {
-    try {
-      const detail = await getNovelFromD1(context.env.DB, id, viewer, matureAccess);
-      if (detail) {
-        const novel = detail.novel;
-        const relatedNovels = (await getD1Novels(
-          context.env.DB,
-          viewer,
-          matureAccess,
-          "",
-          novel.tags[0] ?? "",
-          matureAccess.allowed ? "all" : "general",
-          6
-        )).filter((item) => item.id !== novel.id);
-        return context.json<NovelResponse>({
-          novel,
-          comments: detail.comments,
-          relatedNovels,
-          source: "d1",
-          matureAccess
-        });
-      }
-    } catch (error) {
-      if (!isMissingTableError(error, ["novels"])) {
-        console.warn("Unable to read novel from D1", error);
-      }
-    }
-  }
-
-  const novel = fallbackNovels.find((item) => item.id === id);
-  if (!novel || (novel.mature && !matureAccess.allowed)) {
-    return context.json({ message: "Work not found" }, 404);
-  }
-  const relatedNovels = filterNovels(
-    fallbackNovels.filter((item) => item.id !== novel.id),
-    matureAccess,
-    "",
-    novel.tags[0] ?? "",
-    matureAccess.allowed ? "all" : "general"
-  ).slice(0, 6);
-  return context.json<NovelResponse>({
-    novel,
-    comments: [],
-    relatedNovels,
-    source: "fallback",
-    matureAccess
-  });
-});
-
-app.put("/api/novels/:id", async (context) => {
-  if (!context.env.DB) {
-    return context.json({ message: "D1 database is required." }, 503);
-  }
-  const user = await getCurrentUser(context.env.DB, context.req.raw);
-  if (!user) {
-    return context.json({ message: "Sign in to update novels." }, 401);
-  }
-  if (!user.emailVerified && user.role !== "admin") {
-    return context.json({ message: "Verify your email before updating novels." }, 403);
-  }
-  const rateLimitError = await enforceRateLimit(context, {
-    action: "novels:update",
-    userId: user.id,
-    ...rateLimitDefaults.uploads
-  });
-  if (rateLimitError) {
-    return rateLimitError;
-  }
-  const csrfError = await validateCsrf(context);
-  if (csrfError) {
-    return csrfError;
-  }
-  const parsed = await parseJson(context, novelUpdateSchema);
-  if (!parsed.success) {
-    return context.json({ message: "Novel details are invalid." }, 400);
-  }
-  const id = context.req.param("id");
-  const existing = await context.env.DB.prepare(
-    `SELECT id, creator_id, title, description, excerpt, body, cover_image_url, cover_color,
-            tags_json, mature_rating, visibility, is_draft, series_id, chapter_number, content_format
-     FROM novels
-     WHERE id = ?
-       AND deleted_at IS NULL
-     LIMIT 1`
-  )
-    .bind(id)
-    .first<{
-      id: string;
-      creator_id: string;
-      title: string;
-      description: string | null;
-      excerpt: string | null;
-      body: string;
-      cover_image_url: string | null;
-      cover_color: string | null;
-      tags_json: string;
-      mature_rating: string | null;
-      visibility: string | null;
-      is_draft: number | null;
-      series_id: string | null;
-      chapter_number: number | null;
-      content_format: string | null;
-    }>();
-  if (!existing) {
-    return context.json({ message: "Novel not found." }, 404);
-  }
-  if (existing.creator_id !== user.id && user.role !== "admin") {
-    return context.json({ message: "You can only update your own novels." }, 403);
-  }
-
-  const matureRating = parsed.data.matureRating ?? asMatureRating(existing.mature_rating);
-  if (matureRating !== "general" && !matureAccessFor(context, user).allowed) {
-    return context.json({ message: "Verify your age before publishing mature novels." }, 403);
-  }
-  const body = parsed.data.content?.trim() ?? existing.body;
-  const contentFormat = parsed.data.contentFormat ?? (existing.content_format === "plain" ? "plain" : "markdown");
-  const wordCount = estimateWordCount(body);
-  const readMinutes = Math.max(1, Math.ceil(wordCount / 220));
-  const description =
-    parsed.data.description !== undefined
-      ? parsed.data.description
-      : existing.description ?? existing.excerpt ?? excerptFromBody(body);
-  const excerpt = excerptFromBody(description || body);
-  const tags =
-    parsed.data.tags !== undefined
-      ? await canonicalizeArtworkTags(context.env.DB, parseTagInput(parsed.data.tags))
-      : parseTags(existing.tags_json);
-  const visibility = parsed.data.visibility ?? asNovelVisibility(existing.visibility);
-  const isDraft =
-    parsed.data.isDraft !== undefined
-      ? parsed.data.isDraft
-      : Boolean(existing.is_draft);
-  const seriesId = parsed.data.seriesId !== undefined ? parsed.data.seriesId : existing.series_id;
-  const chapterNumber =
-    parsed.data.chapterNumber !== undefined ? parsed.data.chapterNumber : existing.chapter_number;
-  const toc = extractNovelToc(body, contentFormat);
-  if (seriesId) {
-    const series = await context.env.DB.prepare(
-      "SELECT id FROM novel_series WHERE id = ? AND user_id = ? AND deleted_at IS NULL LIMIT 1"
-    )
-      .bind(seriesId, existing.creator_id)
-      .first<{ id: string }>();
-    if (!series) {
-      return context.json({ message: "Choose a series owned by this novel author." }, 400);
-    }
-  }
-
-  await context.env.DB.prepare(
-    `UPDATE novels
-     SET title = ?,
-         description = ?,
-         excerpt = ?,
-         body = ?,
-         cover_image_url = ?,
-         cover_color = ?,
-         tags_json = ?,
-         word_count = ?,
-         read_minutes = ?,
-         mature = ?,
-         mature_rating = ?,
-         visibility = ?,
-         is_draft = ?,
-         series_id = ?,
-         chapter_number = ?,
-         content_format = ?,
-         toc_json = ?,
-         updated_at = CURRENT_TIMESTAMP
-     WHERE id = ?`
-  )
-    .bind(
-      parsed.data.title ?? existing.title,
-      description,
-      excerpt,
-      body,
-      parsed.data.coverImageUrl !== undefined ? parsed.data.coverImageUrl || null : existing.cover_image_url,
-      parsed.data.coverColor ?? existing.cover_color ?? "#fa9ebc",
-      JSON.stringify(tags),
-      wordCount,
-      readMinutes,
-      matureRating === "general" ? 0 : 1,
-      matureRating,
-      visibility,
-      isDraft || visibility === "private" ? 1 : 0,
-      seriesId ?? null,
-      chapterNumber ?? null,
-      contentFormat,
-      JSON.stringify(toc),
-      id
-    )
-    .run();
-  if (parsed.data.tags !== undefined) {
-    await replaceNovelTags(context.env.DB, id, tags);
-  }
-  await syncNovelPublishActivity(context.env.DB, {
-    id,
-    creatorId: existing.creator_id,
-    creatorDisplayName: user.displayName,
-    title: parsed.data.title ?? existing.title,
-    isDraft: isDraft || visibility === "private",
-    visibility
-  });
-
-  const detail = await getNovelFromD1(context.env.DB, id, user, matureAccessFor(context, user), false);
-  if (!detail) {
-    return context.json({ message: "Novel updated, but could not be loaded." }, 500);
-  }
-  return context.json<NovelMutationResponse>({
-    novel: detail.novel,
-    message: detail.novel.isDraft ? "Draft updated." : "Novel updated."
-  });
-});
-
-app.delete("/api/novels/:id", async (context) => {
-  if (!context.env.DB) {
-    return context.json({ message: "D1 database is required." }, 503);
-  }
-  const user = await getCurrentUser(context.env.DB, context.req.raw);
-  if (!user) {
-    return context.json({ message: "Sign in to delete novels." }, 401);
-  }
-  const rateLimitError = await enforceRateLimit(context, {
-    action: "novels:delete",
-    userId: user.id,
-    ...rateLimitDefaults.social
-  });
-  if (rateLimitError) {
-    return rateLimitError;
-  }
-  const csrfError = await validateCsrf(context);
-  if (csrfError) {
-    return csrfError;
-  }
-  const id = context.req.param("id");
-  const novel = await context.env.DB.prepare(
-    "SELECT id, creator_id FROM novels WHERE id = ? AND deleted_at IS NULL LIMIT 1"
-  )
-    .bind(id)
-    .first<{ id: string; creator_id: string }>();
-  if (!novel) {
-    return context.json({ message: "Novel not found." }, 404);
-  }
-  if (novel.creator_id !== user.id && user.role !== "admin") {
-    return context.json({ message: "You can only delete your own novels." }, 403);
-  }
-  await context.env.DB.batch([
-    context.env.DB.prepare(
-      "UPDATE novels SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
-    ).bind(id),
-    context.env.DB.prepare("DELETE FROM activity_events WHERE novel_id = ?").bind(id)
-  ]);
-  return context.json<DeleteNovelResponse>({
-    deleted: true,
-    novelId: id,
-    message: "Novel deleted."
-  });
-});
-
-app.post("/api/novels/:id/like", async (context) => {
-  if (!context.env.DB) {
-    return context.json({ message: "D1 database is required." }, 503);
-  }
-  const user = await getCurrentUser(context.env.DB, context.req.raw);
-  if (!user) {
-    return context.json({ message: "Sign in to like novels." }, 401);
-  }
-  if (!user.emailVerified) {
-    return context.json({ message: "Verify your email before liking novels." }, 403);
-  }
-  const rateLimitError = await enforceRateLimit(context, {
-    action: "novels:like",
-    userId: user.id,
-    ...rateLimitDefaults.social
-  });
-  if (rateLimitError) {
-    return rateLimitError;
-  }
-  const csrfError = await validateCsrf(context);
-  if (csrfError) {
-    return csrfError;
-  }
-
-  const id = context.req.param("id");
-  const detail = await getNovelFromD1(context.env.DB, id, user, matureAccessFor(context, user), false);
-  if (!detail) {
-    return context.json({ message: "Novel not found." }, 404);
-  }
-  const existing = await context.env.DB.prepare(
-    "SELECT novel_id FROM novel_likes WHERE user_id = ? AND novel_id = ? LIMIT 1"
-  )
-    .bind(user.id, id)
-    .first<{ novel_id: string }>();
-
-  let likeAdded = false;
-  if (existing) {
-    await context.env.DB.batch([
-      context.env.DB.prepare("DELETE FROM novel_likes WHERE user_id = ? AND novel_id = ?").bind(user.id, id),
-      context.env.DB.prepare("UPDATE novels SET like_count = MAX(like_count - 1, 0) WHERE id = ?").bind(id)
-    ]);
-  } else {
-    const likeResult = await context.env.DB.prepare(
-      "INSERT OR IGNORE INTO novel_likes (user_id, novel_id) VALUES (?, ?)"
-    )
-      .bind(user.id, id)
-      .run();
-    if ((likeResult.meta.changes ?? 0) > 0) {
-      likeAdded = true;
-      await context.env.DB.prepare("UPDATE novels SET like_count = like_count + 1 WHERE id = ?")
-        .bind(id)
-        .run();
-    }
-  }
-  if (likeAdded) {
-    await createNotification(context.env.DB, {
-      userId: detail.novel.creator.id,
-      actorUserId: user.id,
-      type: "like",
-      novelId: detail.novel.id,
-      message: `${user.displayName} liked "${detail.novel.title}".`
-    });
-    await createActivityEvent(context.env.DB, {
-      actorUserId: user.id,
-      type: "like",
-      novelId: detail.novel.id,
-      message: `${user.displayName} liked "${detail.novel.title}".`
-    });
-  }
-
-  const updated = await getNovelFromD1(context.env.DB, id, user, matureAccessFor(context, user), false);
-  if (!updated) {
-    return context.json({ message: "Novel not found." }, 404);
-  }
-  return context.json<NovelMutationResponse>({
-    novel: updated.novel,
-    message: existing ? "Like removed." : "Novel liked."
-  });
-});
-
-app.post("/api/novels/:id/bookmark", async (context) => {
-  if (!context.env.DB) {
-    return context.json({ message: "D1 database is required." }, 503);
-  }
-  const user = await getCurrentUser(context.env.DB, context.req.raw);
-  if (!user) {
-    return context.json({ message: "Sign in to bookmark novels." }, 401);
-  }
-  const rateLimitError = await enforceRateLimit(context, {
-    action: "novels:bookmark",
-    userId: user.id,
-    ...rateLimitDefaults.social
-  });
-  if (rateLimitError) {
-    return rateLimitError;
-  }
-  const csrfError = await validateCsrf(context);
-  if (csrfError) {
-    return csrfError;
-  }
-
-  const id = context.req.param("id");
-  const detail = await getNovelFromD1(context.env.DB, id, user, matureAccessFor(context, user), false);
-  if (!detail) {
-    return context.json({ message: "Novel not found." }, 404);
-  }
-  const existing = await context.env.DB.prepare(
-    "SELECT novel_id FROM favorite_novels WHERE user_id = ? AND novel_id = ? LIMIT 1"
-  )
-    .bind(user.id, id)
-    .first<{ novel_id: string }>();
-
-  if (existing) {
-    await context.env.DB.batch([
-      context.env.DB.prepare("DELETE FROM favorite_novels WHERE user_id = ? AND novel_id = ?").bind(user.id, id),
-      context.env.DB.prepare("UPDATE novels SET bookmark_count = MAX(bookmark_count - 1, 0) WHERE id = ?").bind(id)
-    ]);
-  } else {
-    await context.env.DB.batch([
-      context.env.DB
-        .prepare(
-          "INSERT OR IGNORE INTO favorite_novels (user_id, novel_id, visibility) VALUES (?, ?, ?)"
-        )
-        .bind(user.id, id, user.bookmarkDefaultVisibility),
-      context.env.DB.prepare("UPDATE novels SET bookmark_count = bookmark_count + 1 WHERE id = ?").bind(id)
-    ]);
-  }
-
-  const updated = await getNovelFromD1(context.env.DB, id, user, matureAccessFor(context, user), false);
-  if (!updated) {
-    return context.json({ message: "Novel not found." }, 404);
-  }
-  return context.json<NovelMutationResponse>({
-    novel: updated.novel,
-    message: existing ? "Bookmark removed." : "Novel bookmarked."
-  });
-});
-
-app.post("/api/novels/:id/comments", async (context) => {
-  if (!context.env.DB) {
-    return context.json({ message: "D1 database is required." }, 503);
-  }
-  const user = await getCurrentUser(context.env.DB, context.req.raw);
-  if (!user) {
-    return context.json({ message: "Sign in to comment on novels." }, 401);
-  }
-  if (!user.emailVerified) {
-    return context.json({ message: "Verify your email before commenting." }, 403);
-  }
-  const rateLimitError = await enforceRateLimit(context, {
-    action: "novels:comment",
-    userId: user.id,
-    ...rateLimitDefaults.comments
-  });
-  if (rateLimitError) {
-    return rateLimitError;
-  }
-  const csrfError = await validateCsrf(context);
-  if (csrfError) {
-    return csrfError;
-  }
-  const parsed = await parseJson(context, protectedCommentSchema);
-  if (!parsed.success) {
-    return context.json({ message: "Comment is invalid." }, 400);
-  }
-  const turnstile = await verifyTurnstile(context, parsed.data.turnstileToken, "comment");
-  if (!turnstile.ok) {
-    return context.json({ message: turnstile.message }, 403);
-  }
-
-  const novelId = context.req.param("id");
-  const detail = await getNovelFromD1(context.env.DB, novelId, user, matureAccessFor(context, user), false);
-  if (!detail) {
-    return context.json({ message: "Novel not found." }, 404);
-  }
-  let parentComment: { id: string; user_id: string | null } | null = null;
-  if (parsed.data.parentId) {
-    parentComment = await context.env.DB.prepare(
-      `SELECT id, user_id
-       FROM novel_comments
-       WHERE id = ?
-         AND novel_id = ?
-         AND deleted_at IS NULL
-       LIMIT 1`
-    )
-      .bind(parsed.data.parentId, novelId)
-      .first<{ id: string; user_id: string | null }>();
-    if (!parentComment) {
-      return context.json({ message: "Parent comment not found." }, 404);
-    }
-  }
-
-  const commentId = `nvc_${crypto.randomUUID().replaceAll("-", "")}`;
-  await context.env.DB.prepare(
-    `INSERT INTO novel_comments (id, novel_id, user_id, content, parent_comment_id)
-     VALUES (?, ?, ?, ?, ?)`
-  )
-    .bind(commentId, novelId, user.id, parsed.data.body, parsed.data.parentId ?? null)
-    .run();
-  await createNotification(context.env.DB, {
-    userId: detail.novel.creator.id,
-    actorUserId: user.id,
-    type: "comment",
-    novelId: detail.novel.id,
-    commentId,
-    message: `${user.displayName} commented on "${detail.novel.title}".`
-  });
-  if (parentComment?.user_id && parentComment.user_id !== detail.novel.creator.id) {
-    await createNotification(context.env.DB, {
-      userId: parentComment.user_id,
-      actorUserId: user.id,
-      type: "comment",
-      novelId: detail.novel.id,
-      commentId,
-      message: `${user.displayName} replied to your comment on "${detail.novel.title}".`
-    });
-  }
-  await createActivityEvent(context.env.DB, {
-    actorUserId: user.id,
-    type: "comment",
-    novelId: detail.novel.id,
-    commentId,
-    message: parsed.data.parentId
-      ? `${user.displayName} replied on "${detail.novel.title}".`
-      : `${user.displayName} commented on "${detail.novel.title}".`
-  });
-  const updated = await getNovelFromD1(context.env.DB, novelId, user, matureAccessFor(context, user), false);
-  const comment = updated?.comments.find((item) => item.id === commentId);
-  if (!updated || !comment) {
-    return context.json({ message: "Comment could not be loaded." }, 500);
-  }
-  return context.json<NovelCommentResponse>(
-    {
-      comment,
-      novel: updated.novel,
-      message: parentComment ? "Reply posted." : "Comment posted."
-    },
-    201
-  );
-});
-
-app.put("/api/novel-comments/:id", async (context) => {
-  if (!context.env.DB) {
-    return context.json({ message: "D1 database is required." }, 503);
-  }
-  const user = await getCurrentUser(context.env.DB, context.req.raw);
-  if (!user) {
-    return context.json({ message: "Sign in to update comments." }, 401);
-  }
-  const rateLimitError = await enforceRateLimit(context, {
-    action: "novels:comment-update",
-    userId: user.id,
-    ...rateLimitDefaults.comments
-  });
-  if (rateLimitError) {
-    return rateLimitError;
-  }
-  const csrfError = await validateCsrf(context);
-  if (csrfError) {
-    return csrfError;
-  }
-  const parsed = await parseJson(context, commentSchema);
-  if (!parsed.success) {
-    return context.json({ message: "Comment is invalid." }, 400);
-  }
-
-  const id = context.req.param("id");
-  const comment = await context.env.DB.prepare(
-    `SELECT novel_comments.id, novel_comments.novel_id, novel_comments.user_id, novels.creator_id, novels.title
-     FROM novel_comments
-     JOIN novels ON novels.id = novel_comments.novel_id
-     WHERE novel_comments.id = ?
-       AND novel_comments.deleted_at IS NULL
-       AND novels.deleted_at IS NULL
-     LIMIT 1`
-  )
-    .bind(id)
-    .first<{ id: string; novel_id: string; user_id: string | null; creator_id: string; title: string }>();
-  if (!comment) {
-    return context.json({ message: "Comment not found." }, 404);
-  }
-  const detail = await getNovelFromD1(context.env.DB, comment.novel_id, user, matureAccessFor(context, user), false);
-  if (!detail) {
-    return context.json({ message: "Comment not found." }, 404);
-  }
-  if (comment.user_id !== user.id && user.role !== "admin") {
-    return context.json({ message: "You can only edit your own comments." }, 403);
-  }
-  await context.env.DB.prepare(
-    "UPDATE novel_comments SET content = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
-  )
-    .bind(parsed.data.body, id)
-    .run();
-  const updated = await getNovelFromD1(context.env.DB, comment.novel_id, user, matureAccessFor(context, user), false);
-  const updatedComment = updated?.comments.find((item) => item.id === id);
-  if (!updated || !updatedComment) {
-    return context.json({ message: "Comment could not be loaded." }, 500);
-  }
-  return context.json<NovelCommentResponse>({
-    comment: updatedComment,
-    novel: updated.novel,
-    message: "Comment updated."
-  });
-});
-
-app.delete("/api/novel-comments/:id", async (context) => {
-  if (!context.env.DB) {
-    return context.json({ message: "D1 database is required." }, 503);
-  }
-  const user = await getCurrentUser(context.env.DB, context.req.raw);
-  if (!user) {
-    return context.json({ message: "Sign in to delete comments." }, 401);
-  }
-  const rateLimitError = await enforceRateLimit(context, {
-    action: "novels:comment-delete",
-    userId: user.id,
-    ...rateLimitDefaults.comments
-  });
-  if (rateLimitError) {
-    return rateLimitError;
-  }
-  const csrfError = await validateCsrf(context);
-  if (csrfError) {
-    return csrfError;
-  }
-
-  const id = context.req.param("id");
-  const comment = await context.env.DB.prepare(
-    `SELECT novel_comments.id, novel_comments.novel_id, novel_comments.user_id, novels.creator_id, novels.title
-     FROM novel_comments
-     JOIN novels ON novels.id = novel_comments.novel_id
-     WHERE novel_comments.id = ?
-       AND novel_comments.deleted_at IS NULL
-       AND novels.deleted_at IS NULL
-     LIMIT 1`
-  )
-    .bind(id)
-    .first<{ id: string; novel_id: string; user_id: string | null; creator_id: string; title: string }>();
-  if (!comment) {
-    return context.json({ message: "Comment not found." }, 404);
-  }
-  const detail = await getNovelFromD1(context.env.DB, comment.novel_id, user, matureAccessFor(context, user), false);
-  if (!detail) {
-    return context.json({ message: "Comment not found." }, 404);
-  }
-  if (!isStaffRole(user.role) && comment.user_id !== user.id && comment.creator_id !== user.id) {
-    return context.json({ message: "You cannot delete this comment." }, 403);
-  }
-  await context.env.DB.batch([
-    context.env.DB.prepare(
-      "UPDATE novel_comments SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
-    ).bind(id),
-    context.env.DB.prepare("DELETE FROM activity_events WHERE comment_id = ?").bind(id)
-  ]);
-  if (isStaffRole(user.role) && comment.user_id) {
-    await createNotification(context.env.DB, {
-      userId: comment.user_id,
-      actorUserId: user.id,
-      type: "moderation",
-      novelId: comment.novel_id,
-      commentId: id,
-      message: `Your comment on "${comment.title}" was removed by moderation.`
-    });
-  }
-  const updated = await getNovelFromD1(context.env.DB, comment.novel_id, user, matureAccessFor(context, user), false);
-  if (!updated) {
-    return context.json({ message: "Comment deleted." });
-  }
-  return context.json<DeleteNovelCommentResponse>({
-    deleted: true,
-    commentId: id,
-    novel: updated.novel,
-    message: "Comment deleted."
-  });
-});
-
-app.get("/api/novel-series", async (context) => {
-  if (!context.env.DB) {
-    return authUnavailable(context);
-  }
-  const user = await getCurrentUser(context.env.DB, context.req.raw);
-  if (!user) {
-    return context.json({ message: "Sign in to view novel series." }, 401);
-  }
-  return context.json<NovelSeriesListResponse>({
-    series: await getUserNovelSeries(context.env.DB, user.id)
-  });
-});
-
-app.post("/api/novel-series", async (context) => {
-  if (!context.env.DB) {
-    return authUnavailable(context);
-  }
-  const user = await getCurrentUser(context.env.DB, context.req.raw);
-  if (!user) {
-    return context.json({ message: "Sign in to create novel series." }, 401);
-  }
-  const rateLimitError = await enforceRateLimit(context, {
-    action: "novel-series:create",
-    userId: user.id,
-    ...rateLimitDefaults.collections
-  });
-  if (rateLimitError) {
-    return rateLimitError;
-  }
-  const csrfError = await validateCsrf(context);
-  if (csrfError) {
-    return csrfError;
-  }
-  const parsed = await parseJson(context, novelSeriesSchema);
-  if (!parsed.success) {
-    return context.json({ message: "Series details are invalid." }, 400);
-  }
-  await ensureCreatorIdentity(context.env.DB, user);
-  const id = `nvs_${crypto.randomUUID().replaceAll("-", "")}`;
-  await context.env.DB.prepare(
-    `INSERT INTO novel_series (id, user_id, title, description, updated_at)
-     VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)`
-  )
-    .bind(id, user.id, parsed.data.title, parsed.data.description)
-    .run();
-  const series = (await getUserNovelSeries(context.env.DB, user.id)).find((item) => item.id === id);
-  if (!series) {
-    return context.json({ message: "Series could not be loaded." }, 500);
-  }
-  return context.json<NovelSeriesResponse>({ series, message: "Novel series created." }, 201);
-});
-
-app.get("/api/novel-series/:id", async (context) => {
-  if (!context.env.DB) {
-    return authUnavailable(context);
-  }
-  const seriesId = context.req.param("id");
-  const viewer = await getCurrentUser(context.env.DB, context.req.raw);
-  const row = await getNovelSeriesSummaryById(context.env.DB, seriesId);
-  if (!row) {
-    return context.json({ message: "Series not found." }, 404);
-  }
-  const canManage = viewer?.id === row.user_id || viewer?.role === "admin";
-  if (!canManage) {
-    if (
-      !canViewProfileVisibility(
-        asProfileVisibility(row.user_profile_visibility),
-        row.user_id,
-        viewer
-      )
-    ) {
-      return context.json({ message: viewer ? "Series not found." : "Sign in to view this series." }, viewer ? 404 : 401);
-    }
-    if (viewer && (await userBlockedPair(context.env.DB, viewer.id, row.user_id))) {
-      return context.json({ message: "Series not found." }, 404);
-    }
-  }
-  const matureAccess = matureAccessFor(context, viewer);
-  const [novels, following] = await Promise.all([
-    getNovelsForSeries(context.env.DB, seriesId, row.user_id, viewer, matureAccess),
-    viewerFollowsCreator(context.env.DB, viewer?.id, row.user_id)
-  ]);
-  return context.json<NovelSeriesDetailResponse>({
-    series: novelSeriesFromRow(row),
-    owner: { ...novelSeriesOwnerFromRow(row), following },
-    novels,
-    canManage,
-    matureAccess
-  });
-});
-
-app.put("/api/novel-series/:id", async (context) => {
-  if (!context.env.DB) {
-    return authUnavailable(context);
-  }
-  const user = await getCurrentUser(context.env.DB, context.req.raw);
-  if (!user) {
-    return context.json({ message: "Sign in to update novel series." }, 401);
-  }
-  const rateLimitError = await enforceRateLimit(context, {
-    action: "novel-series:update",
-    userId: user.id,
-    ...rateLimitDefaults.collections
-  });
-  if (rateLimitError) {
-    return rateLimitError;
-  }
-  const csrfError = await validateCsrf(context);
-  if (csrfError) {
-    return csrfError;
-  }
-  const parsed = await parseJson(context, novelSeriesSchema);
-  if (!parsed.success) {
-    return context.json({ message: "Series details are invalid." }, 400);
-  }
-  const seriesId = context.req.param("id");
-  const row = await getNovelSeriesSummaryById(context.env.DB, seriesId);
-  if (!row) {
-    return context.json({ message: "Series not found." }, 404);
-  }
-  if (row.user_id !== user.id && user.role !== "admin") {
-    return context.json({ message: "You can only update your own novel series." }, 403);
-  }
-  await context.env.DB.prepare(
-    `UPDATE novel_series
-     SET title = ?,
-         description = ?,
-         updated_at = CURRENT_TIMESTAMP
-     WHERE id = ?`
-  )
-    .bind(parsed.data.title, parsed.data.description, seriesId)
-    .run();
-  const updated = await getNovelSeriesSummaryById(context.env.DB, seriesId);
-  if (!updated) {
-    return context.json({ message: "Series could not be loaded." }, 500);
-  }
-  return context.json<NovelSeriesResponse>({
-    series: novelSeriesFromRow(updated),
-    message: "Novel series updated."
-  });
-});
-
-app.delete("/api/novel-series/:id", async (context) => {
-  if (!context.env.DB) {
-    return authUnavailable(context);
-  }
-  const user = await getCurrentUser(context.env.DB, context.req.raw);
-  if (!user) {
-    return context.json({ message: "Sign in to delete novel series." }, 401);
-  }
-  const rateLimitError = await enforceRateLimit(context, {
-    action: "novel-series:delete",
-    userId: user.id,
-    ...rateLimitDefaults.collections
-  });
-  if (rateLimitError) {
-    return rateLimitError;
-  }
-  const csrfError = await validateCsrf(context);
-  if (csrfError) {
-    return csrfError;
-  }
-  const seriesId = context.req.param("id");
-  const row = await getNovelSeriesSummaryById(context.env.DB, seriesId);
-  if (!row) {
-    return context.json({ message: "Series not found." }, 404);
-  }
-  if (row.user_id !== user.id && user.role !== "admin") {
-    return context.json({ message: "You can only delete your own novel series." }, 403);
-  }
-  await context.env.DB.batch([
-    context.env.DB.prepare(
-      "UPDATE novel_series SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
-    ).bind(seriesId),
-    context.env.DB.prepare(
-      "UPDATE novels SET series_id = NULL, chapter_number = NULL, updated_at = CURRENT_TIMESTAMP WHERE series_id = ?"
-    ).bind(seriesId)
-  ]);
-  return context.json<DeleteNovelSeriesResponse>({
-    deleted: true,
-    seriesId,
-    message: "Novel series deleted."
-  });
-});
-
-app.post("/api/novel-series/:id/novels", async (context) => {
-  if (!context.env.DB) {
-    return authUnavailable(context);
-  }
-  const user = await getCurrentUser(context.env.DB, context.req.raw);
-  if (!user) {
-    return context.json({ message: "Sign in to update novel series." }, 401);
-  }
-  const rateLimitError = await enforceRateLimit(context, {
-    action: "novel-series:chapters",
-    userId: user.id,
-    ...rateLimitDefaults.collections
-  });
-  if (rateLimitError) {
-    return rateLimitError;
-  }
-  const csrfError = await validateCsrf(context);
-  if (csrfError) {
-    return csrfError;
-  }
-  const parsed = await parseJson(context, novelSeriesChapterSchema);
-  if (!parsed.success) {
-    return context.json({ message: "Chapter details are invalid." }, 400);
-  }
-  const seriesId = context.req.param("id");
-  const row = await getNovelSeriesSummaryById(context.env.DB, seriesId);
-  if (!row) {
-    return context.json({ message: "Series not found." }, 404);
-  }
-  if (row.user_id !== user.id && user.role !== "admin") {
-    return context.json({ message: "You can only update your own novel series." }, 403);
-  }
-  const novel = await context.env.DB.prepare(
-    "SELECT id, creator_id, series_id FROM novels WHERE id = ? AND deleted_at IS NULL LIMIT 1"
-  )
-    .bind(parsed.data.novelId)
-    .first<{ id: string; creator_id: string; series_id: string | null }>();
-  if (!novel || novel.creator_id !== row.user_id) {
-    return context.json({ message: "Choose a novel owned by this series author." }, 404);
-  }
-  const added = novel.series_id !== seriesId;
-  if (added) {
-    const nextChapter =
-      parsed.data.chapterNumber ??
-      ((await context.env.DB.prepare(
-        "SELECT COALESCE(MAX(chapter_number), 0) + 1 AS next_chapter FROM novels WHERE series_id = ? AND deleted_at IS NULL"
-      )
-        .bind(seriesId)
-        .first<{ next_chapter: number }>())?.next_chapter ?? 1);
-    await context.env.DB.prepare(
-      "UPDATE novels SET series_id = ?, chapter_number = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
-    )
-      .bind(seriesId, nextChapter, novel.id)
-      .run();
-  } else {
-    await context.env.DB.prepare(
-      "UPDATE novels SET series_id = NULL, chapter_number = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
-    )
-      .bind(novel.id)
-      .run();
-  }
-  await context.env.DB.prepare("UPDATE novel_series SET updated_at = CURRENT_TIMESTAMP WHERE id = ?")
-    .bind(seriesId)
-    .run();
-  const [updatedSeriesRow, updatedNovel] = await Promise.all([
-    getNovelSeriesSummaryById(context.env.DB, seriesId),
-    getNovelFromD1(context.env.DB, novel.id, user, matureAccessFor(context, user), false)
-  ]);
-  if (!updatedSeriesRow || !updatedNovel) {
-    return context.json({ message: "Series could not be loaded." }, 500);
-  }
-  return context.json<NovelSeriesItemResponse>({
-    series: novelSeriesFromRow(updatedSeriesRow),
-    novel: updatedNovel.novel,
-    added,
-    message: added ? "Novel added as a chapter." : "Novel removed from series."
-  });
-});
-
-app.put("/api/novel-series/:id/novels/order", async (context) => {
-  const db = context.env.DB;
-  if (!db) {
-    return authUnavailable(context);
-  }
-  const user = await getCurrentUser(db, context.req.raw);
-  if (!user) {
-    return context.json({ message: "Sign in to reorder chapters." }, 401);
-  }
-  const rateLimitError = await enforceRateLimit(context, {
-    action: "novel-series:chapter-order",
-    userId: user.id,
-    ...rateLimitDefaults.collections
-  });
-  if (rateLimitError) {
-    return rateLimitError;
-  }
-  const csrfError = await validateCsrf(context);
-  if (csrfError) {
-    return csrfError;
-  }
-  const parsed = await parseJson(context, novelSeriesOrderSchema);
-  if (!parsed.success || new Set(parsed.data.novelIds).size !== parsed.data.novelIds.length) {
-    return context.json({ message: "Chapter order is invalid." }, 400);
-  }
-  const seriesId = context.req.param("id");
-  const row = await getNovelSeriesSummaryById(db, seriesId);
-  if (!row) {
-    return context.json({ message: "Series not found." }, 404);
-  }
-  if (row.user_id !== user.id && user.role !== "admin") {
-    return context.json({ message: "You can only reorder your own novel series." }, 403);
-  }
-  const currentRows = await db.prepare(
-    "SELECT id FROM novels WHERE series_id = ? AND creator_id = ? AND deleted_at IS NULL"
-  )
-    .bind(seriesId, row.user_id)
-    .all<{ id: string }>();
-  const currentIds = new Set(currentRows.results.map((item) => item.id));
-  if (
-    currentIds.size !== parsed.data.novelIds.length ||
-    !parsed.data.novelIds.every((novelId) => currentIds.has(novelId))
-  ) {
-    return context.json({ message: "Include every chapter exactly once." }, 400);
-  }
-  await db.batch([
-    ...parsed.data.novelIds.map((novelId, index) =>
-      db.prepare(
-        "UPDATE novels SET chapter_number = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND series_id = ?"
-      ).bind(index + 1, novelId, seriesId)
-    ),
-    db.prepare("UPDATE novel_series SET updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(seriesId)
-  ]);
-  const updated = await getNovelSeriesSummaryById(db, seriesId);
-  if (!updated) {
-    return context.json({ message: "Series could not be loaded." }, 500);
-  }
-  return context.json<NovelSeriesResponse>({
-    series: novelSeriesFromRow(updated),
-    message: "Chapter order updated."
-  });
-});
 
 app.get("/api/reading-lists", async (context) => {
   if (!context.env.DB) {
@@ -18880,6 +18275,9 @@ app.get("/api/reading-lists/:id", async (context) => {
   }
   const canManage = viewer?.id === row.user_id || viewer?.role === "admin";
   if (!canManage) {
+    if (row.user_suspended_at) {
+      return context.json({ message: "Reading list not found." }, 404);
+    }
     if (asCollectionVisibility(row.visibility) !== "public") {
       return context.json({ message: "Reading list not found." }, viewer ? 404 : 401);
     }
@@ -18901,8 +18299,11 @@ app.get("/api/reading-lists/:id", async (context) => {
     getNovelsForReadingList(context.env.DB, readingListId, row.user_id, viewer, matureAccess),
     viewerFollowsCreator(context.env.DB, viewer?.id, row.user_id)
   ]);
+  const readingList = readingListFromRow(row);
   return context.json<ReadingListDetailResponse>({
-    readingList: readingListFromRow(row),
+    readingList: canManage
+      ? readingList
+      : { ...readingList, novelCount: novels.length, novelIds: novels.map((novel) => novel.id) },
     owner: { ...readingListOwnerFromRow(row), following },
     novels,
     canManage,
@@ -18942,6 +18343,23 @@ app.put("/api/reading-lists/:id", async (context) => {
   if (row.user_id !== user.id && user.role !== "admin") {
     return context.json({ message: "You can only update your own reading lists." }, 403);
   }
+  await createCrossUserStaffAuditIntent(context.env.DB, user, row.user_id, {
+    action: "reading_list.update",
+    targetType: "reading_list",
+    targetId: readingListId,
+    summary: `Update reading list "${parsed.data.title}".`,
+    metadata: {
+      title: parsed.data.title,
+      previousTitle: row.title,
+      visibility: parsed.data.visibility,
+      previousVisibility: row.visibility,
+      changedFields: [
+        ...(row.title !== parsed.data.title ? ["title"] : []),
+        ...(row.description !== parsed.data.description ? ["description"] : []),
+        ...(row.visibility !== parsed.data.visibility ? ["visibility"] : [])
+      ]
+    }
+  });
   await context.env.DB.prepare(
     `UPDATE reading_lists
      SET title = ?,
@@ -18990,6 +18408,17 @@ app.delete("/api/reading-lists/:id", async (context) => {
   if (row.user_id !== user.id && user.role !== "admin") {
     return context.json({ message: "You can only delete your own reading lists." }, 403);
   }
+  await createCrossUserStaffAuditIntent(context.env.DB, user, row.user_id, {
+    action: "reading_list.delete",
+    targetType: "reading_list",
+    targetId: readingListId,
+    summary: `Delete reading list "${row.title}".`,
+    metadata: {
+      title: row.title,
+      visibility: row.visibility,
+      novelCount: row.novel_count
+    }
+  });
   await context.env.DB.prepare(
     "UPDATE reading_lists SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
   )
@@ -19034,6 +18463,11 @@ app.post("/api/reading-lists/:id/novels", async (context) => {
   if (row.user_id !== user.id && user.role !== "admin") {
     return context.json({ message: "You can only update your own reading lists." }, 403);
   }
+  const existing = await context.env.DB.prepare(
+    "SELECT novel_id FROM reading_list_novels WHERE reading_list_id = ? AND novel_id = ? LIMIT 1"
+  )
+    .bind(readingListId, parsed.data.novelId)
+    .first<{ novel_id: string }>();
   const detail = await getNovelFromD1(
     context.env.DB,
     parsed.data.novelId,
@@ -19041,15 +18475,31 @@ app.post("/api/reading-lists/:id/novels", async (context) => {
     matureAccessFor(context, user),
     false
   );
-  if (!detail) {
+  if (!existing && !detail) {
     return context.json({ message: "Novel not found." }, 404);
   }
-  const existing = await context.env.DB.prepare(
-    "SELECT novel_id FROM reading_list_novels WHERE reading_list_id = ? AND novel_id = ? LIMIT 1"
-  )
-    .bind(readingListId, parsed.data.novelId)
-    .first<{ novel_id: string }>();
   const added = !existing;
+  const position = existing
+    ? null
+    : parsed.data.position ??
+      ((await context.env.DB.prepare(
+        "SELECT COALESCE(MAX(position), -1) + 1 AS next_position FROM reading_list_novels WHERE reading_list_id = ?"
+      )
+        .bind(readingListId)
+        .first<{ next_position: number }>())?.next_position ?? 0);
+  await createCrossUserStaffAuditIntent(context.env.DB, user, row.user_id, {
+    action: added ? "reading_list.novel_add" : "reading_list.novel_remove",
+    targetType: "reading_list",
+    targetId: readingListId,
+    summary: `${added ? "Add a novel to" : "Remove a novel from"} reading list "${row.title}".`,
+    metadata: {
+      title: row.title,
+      novelId: parsed.data.novelId,
+      added,
+      position,
+      previousNovelCount: row.novel_count
+    }
+  });
   if (existing) {
     await context.env.DB.prepare(
       "DELETE FROM reading_list_novels WHERE reading_list_id = ? AND novel_id = ?"
@@ -19057,13 +18507,6 @@ app.post("/api/reading-lists/:id/novels", async (context) => {
       .bind(readingListId, parsed.data.novelId)
       .run();
   } else {
-    const position =
-      parsed.data.position ??
-      ((await context.env.DB.prepare(
-        "SELECT COALESCE(MAX(position), -1) + 1 AS next_position FROM reading_list_novels WHERE reading_list_id = ?"
-      )
-        .bind(readingListId)
-        .first<{ next_position: number }>())?.next_position ?? 0);
     await context.env.DB.prepare(
       "INSERT OR IGNORE INTO reading_list_novels (reading_list_id, novel_id, position) VALUES (?, ?, ?)"
     )
@@ -19077,10 +18520,21 @@ app.post("/api/reading-lists/:id/novels", async (context) => {
   if (!updated) {
     return context.json({ message: "Reading list could not be loaded." }, 500);
   }
+  const readingList = readingListFromRow(updated);
+  if (!detail) {
+    return context.json<ReadingListNovelResponse>({
+      readingList,
+      added: false,
+      novelAvailable: false,
+      novelId: parsed.data.novelId,
+      message: "Novel removed from reading list."
+    });
+  }
   return context.json<ReadingListNovelResponse>({
-    readingList: readingListFromRow(updated),
-    novel: detail.novel,
+    readingList,
     added,
+    novelAvailable: true,
+    novel: detail.novel,
     message: added ? "Novel added to reading list." : "Novel removed from reading list."
   });
 });
@@ -19130,6 +18584,17 @@ app.put("/api/reading-lists/:id/novels/order", async (context) => {
   ) {
     return context.json({ message: "Include every reading-list novel exactly once." }, 400);
   }
+  await createCrossUserStaffAuditIntent(db, user, row.user_id, {
+    action: "reading_list.reorder",
+    targetType: "reading_list",
+    targetId: readingListId,
+    summary: `Reorder reading list "${row.title}".`,
+    metadata: {
+      title: row.title,
+      novelCount: parsed.data.novelIds.length,
+      firstNovelId: parsed.data.novelIds[0] ?? null
+    }
+  });
   await db.batch([
     ...parsed.data.novelIds.map((novelId, index) =>
       db.prepare(
@@ -19214,48 +18679,12 @@ app.post("/api/artworks/:id/report", async (context) => {
     return context.json({ message: turnstile.message }, 403);
   }
 
-  const artwork = await context.env.DB.prepare(
-    `SELECT id, creator_id, title, mature, mature_rating, visibility
-     FROM artworks
-     WHERE id = ?
-       AND hidden_at IS NULL
-     LIMIT 1`
-  )
-    .bind(id)
-    .first<{
-      id: string;
-      creator_id: string;
-      title: string;
-      mature: number;
-      mature_rating: string | null;
-      visibility: string | null;
-    }>();
+  const artwork = await getArtworkInteractionTarget(context, id, user);
   if (!artwork) {
-    return context.json({ message: "Artwork not found" }, 404);
-  }
-  if (
-    !canViewDirectArtworkVisibility(
-      asArtworkVisibility(artwork.visibility),
-      artwork.creator_id,
-      user
-    )
-  ) {
-    return context.json({ message: "Artwork not found" }, 404);
-  }
-  if (!(await canViewCreatorProfile(context.env.DB, artwork.creator_id, user))) {
     return context.json({ message: "Artwork not found" }, 404);
   }
   if (artwork.creator_id === user.id) {
     return context.json({ message: "You cannot report your own artwork." }, 400);
-  }
-  if (await userBlockedPair(context.env.DB, user.id, artwork.creator_id)) {
-    return context.json({ message: "Artwork not found" }, 404);
-  }
-  if (
-    (Boolean(artwork.mature) || asMatureRating(artwork.mature_rating) !== "general") &&
-    !matureAccessFor(context, user).allowed
-  ) {
-    return context.json({ message: "Artwork not found" }, 404);
   }
 
   const reportId = `rpt_${crypto.randomUUID().replaceAll("-", "")}`;
@@ -19345,6 +18774,18 @@ app.put("/api/artworks/:id", async (context) => {
     user,
     publicArtworkReviewEnabled
   );
+  await createCrossUserStaffAuditIntent(context.env.DB, user, artwork.creator_id, {
+    action: "artwork.update",
+    targetType: "artwork",
+    targetId: id,
+    summary: `Update artwork "${parsed.data.title}".`,
+    metadata: {
+      title: parsed.data.title,
+      visibility: parsed.data.visibility,
+      matureRating: parsed.data.matureRating,
+      reviewStatus
+    }
+  });
   await context.env.DB.batch([
     context.env.DB.prepare(
       `UPDATE artworks
@@ -19376,7 +18817,7 @@ app.put("/api/artworks/:id", async (context) => {
     parsed.data.visibility === "public" && reviewStatus === "approved"
       ? context.env.DB.prepare(
           `INSERT INTO activity_events (id, actor_user_id, type, artwork_id, message, created_at)
-           SELECT ?, ?, 'publish', ?, ?, CURRENT_TIMESTAMP
+           SELECT ?, ?, 'publish', ?, ?, ${d1IsoNowSql}
            WHERE NOT EXISTS (
              SELECT 1
              FROM activity_events
@@ -19438,14 +18879,14 @@ app.post("/api/artworks/:id/images", async (context) => {
   }
 
   const artwork = await db.prepare(
-    `SELECT id, creator_id, title
+    `SELECT id, creator_id, title, media_operation_token
      FROM artworks
      WHERE id = ?
        AND hidden_at IS NULL
      LIMIT 1`
   )
     .bind(id)
-    .first<{ id: string; creator_id: string; title: string }>();
+    .first<{ id: string; creator_id: string; title: string; media_operation_token: string }>();
   if (!artwork) {
     return context.json({ message: "Artwork not found" }, 404);
   }
@@ -19457,6 +18898,7 @@ app.post("/api/artworks/:id/images", async (context) => {
     `SELECT
        id,
        artwork_id,
+       object_key,
        image_url,
        thumbnail_url,
        width,
@@ -19475,6 +18917,14 @@ app.post("/api/artworks/:id/images", async (context) => {
     return context.json({ message: `Artwork already has ${maxUploadFiles} images.` }, 400);
   }
 
+  const requestSizeError = multipartRequestSizeError(
+    context,
+    maxArtworkUploadTotalBytes,
+    "Artwork uploads must be 32 MB or smaller in total."
+  );
+  if (requestSizeError) {
+    return requestSizeError;
+  }
   const body = await context.req.parseBody({ all: true });
   const files = normalizeUploadFiles(body.files ?? body.file);
   const remainingSlots = maxUploadFiles - existingImages.length;
@@ -19483,6 +18933,9 @@ app.post("/api/artworks/:id/images", async (context) => {
   }
   if (files.length > remainingSlots) {
     return context.json({ message: `Add ${remainingSlots} image${remainingSlots === 1 ? "" : "s"} or fewer.` }, 400);
+  }
+  if (artworkUploadTotalSize(files) > maxArtworkUploadTotalBytes) {
+    return context.json({ message: "Artwork uploads must be 32 MB or smaller in total." }, 413);
   }
   const storage = await getUserStorage(db, artwork.creator_id);
   if (!storage) {
@@ -19518,28 +18971,74 @@ app.post("/api/artworks/:id/images", async (context) => {
     });
   }
 
+  await createCrossUserStaffAuditIntent(db, user, artwork.creator_id, {
+    action: "artwork.image_add",
+    targetType: "artwork",
+    targetId: id,
+    summary: `Add ${preparedImages.length} image${preparedImages.length === 1 ? "" : "s"} to artwork "${artwork.title}".`,
+    metadata: {
+      title: artwork.title,
+      imageCount: preparedImages.length,
+      dimensions: preparedImages.map((image) => ({ width: image.width, height: image.height }))
+    }
+  });
+  const uploadReservationId = await reserveArtworkUploadSlots(
+    db,
+    artwork.creator_id,
+    files.length,
+    id
+  );
+  if (!uploadReservationId) {
+    const latestStorage = await getUserStorage(db, artwork.creator_id);
+    return context.json(
+      {
+        message: latestStorage
+          ? uploadStorageLimitMessage(latestStorage, files.length) ??
+            "Storage availability changed. Try the upload again."
+          : "Artwork owner storage could not be loaded."
+      },
+      409
+    );
+  }
+
   const now = new Date().toISOString();
   const newImages: ArtworkImage[] = [];
-  for (const image of preparedImages) {
+  const pendingImages: PendingArtworkImage[] = preparedImages.map((image) => {
     const imageId = `img_${crypto.randomUUID().replaceAll("-", "")}`;
     const objectKey = `artworks/${id}/${imageId}.${image.extension}`;
-    const objectUrl = artworkMediaUrl(objectKey, context.env);
-    await context.env.ARTWORKS.put(objectKey, image.bytes, {
-      httpMetadata: {
-        contentType: image.contentType
-      },
-      customMetadata: {
-        artworkId: id,
-        imageId,
-        title: artwork.title,
-        width: String(image.width),
-        height: String(image.height)
-      }
-    });
+    return {
+      ...image,
+      imageId,
+      objectKey,
+      objectUrl: artworkMediaUrl(objectKey)
+    };
+  });
+  const storedObjectKeys = pendingImages.map((image) => image.objectKey);
+  const mediaOperationToken = newMediaOperationToken();
+  await queueMediaCleanupJobs(db, storedObjectKeys, mediaCleanupIntentDelaySeconds);
+  for (const image of pendingImages) {
+    try {
+      await context.env.ARTWORKS.put(image.objectKey, image.bytes, {
+        httpMetadata: {
+          contentType: image.contentType
+        },
+        customMetadata: {
+          artworkId: id,
+          imageId: image.imageId,
+          title: artwork.title,
+          width: String(image.width),
+          height: String(image.height)
+        }
+      });
+    } catch (error) {
+      await abandonArtworkUpload(db, uploadReservationId, storedObjectKeys);
+      await deleteQueuedMediaKeys(db, context.env.ARTWORKS, storedObjectKeys);
+      throw error;
+    }
     newImages.push({
-      id: imageId,
-      imageUrl: objectUrl,
-      thumbnailUrl: mediaThumbnailUrl(objectUrl),
+      id: image.imageId,
+      imageUrl: image.objectUrl,
+      thumbnailUrl: mediaThumbnailUrl(image.objectUrl),
       width: image.width,
       height: image.height,
       dominantColor: image.dominantColor,
@@ -19547,34 +19046,74 @@ app.post("/api/artworks/:id/images", async (context) => {
     });
   }
 
-  const insertStatements = newImages.map((image) =>
-    db.prepare(
-      `INSERT INTO artwork_images (
+  const insertStatements = [
+    db
+      .prepare(
+        `UPDATE artworks
+         SET media_operation_token = ?
+         WHERE id = ?
+           AND media_operation_token = ?
+           AND EXISTS (
+             SELECT 1
+             FROM artwork_upload_reservations
+             WHERE id = ?
+               AND user_id = ?
+               AND artwork_id = ?
+               AND image_count = ?
+               AND expires_at > ${d1IsoNowSql}
+           )
+           AND ${activeMediaCleanupIntentsSql(storedObjectKeys.length)}`
+      )
+      .bind(
+        mediaOperationToken,
         id,
-        artwork_id,
-        image_url,
-        thumbnail_url,
-        width,
-        height,
-        dominant_color,
-        position,
-        created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(
-      image.id,
-      id,
-      image.imageUrl,
-      image.thumbnailUrl,
-      image.width,
-      image.height,
-      image.dominantColor,
-      image.position,
-      now
+        artwork.media_operation_token,
+        uploadReservationId,
+        artwork.creator_id,
+        id,
+        files.length,
+        ...storedObjectKeys,
+        storedObjectKeys.length
+      ),
+    ...newImages.map((image) =>
+      db.prepare(
+        `INSERT INTO artwork_images (
+          id,
+          artwork_id,
+          object_key,
+          image_url,
+          thumbnail_url,
+          width,
+          height,
+          dominant_color,
+          position,
+          created_at
+        )
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        WHERE EXISTS (
+          SELECT 1 FROM artworks WHERE id = ? AND media_operation_token = ?
+        )`
+      ).bind(
+        image.id,
+        id,
+        mediaKeyFromUrl(image.imageUrl),
+        image.imageUrl,
+        image.thumbnailUrl,
+        image.width,
+        image.height,
+        image.dominantColor,
+        image.position,
+        now,
+        id,
+        mediaOperationToken
+      )
     )
-  );
+  ];
   if (existingImages.length === 0) {
     const firstImage = newImages[0];
     if (!firstImage) {
+      await abandonArtworkUpload(db, uploadReservationId, storedObjectKeys);
+      await deleteQueuedMediaKeys(db, context.env.ARTWORKS, storedObjectKeys);
       return context.json({ message: "Artwork image could not be stored." }, 500);
     }
     insertStatements.push(
@@ -19585,19 +19124,44 @@ app.post("/api/artworks/:id/images", async (context) => {
              width = ?,
              height = ?,
              dominant_color = ?
-         WHERE id = ?`
+         WHERE id = ? AND media_operation_token = ?`
       ).bind(
         firstImage.imageUrl,
         firstImage.thumbnailUrl,
         firstImage.width,
         firstImage.height,
         firstImage.dominantColor,
-        id
+        id,
+        mediaOperationToken
       )
     );
   }
+  insertStatements.push(
+    ...storedObjectKeys.map((key) =>
+      db
+        .prepare(
+          `DELETE FROM media_cleanup_jobs
+           WHERE object_key = ?
+             AND EXISTS (
+               SELECT 1 FROM artworks WHERE id = ? AND media_operation_token = ?
+             )`
+        )
+        .bind(key, id, mediaOperationToken)
+    ),
+    db.prepare("DELETE FROM artwork_upload_reservations WHERE id = ?").bind(uploadReservationId)
+  );
 
-  await db.batch(insertStatements);
+  try {
+    const insertResults = await db.batch(insertStatements);
+    if ((insertResults[0]?.meta.changes ?? 0) === 0) {
+      await abandonArtworkUpload(db, uploadReservationId, storedObjectKeys);
+      await deleteQueuedMediaKeys(db, context.env.ARTWORKS, storedObjectKeys);
+      return context.json({ message: "Artwork images changed during upload. Reload and try again." }, 409);
+    }
+  } catch (error) {
+    await abandonArtworkUpload(db, uploadReservationId, storedObjectKeys);
+    throw error;
+  }
 
   const updated = await getArtworkFromD1(db, id, user);
   if (!updated) {
@@ -19649,14 +19213,14 @@ app.put("/api/artworks/:id/images/order", async (context) => {
   }
 
   const artwork = await db.prepare(
-    `SELECT id, creator_id
+    `SELECT id, creator_id, media_operation_token
      FROM artworks
      WHERE id = ?
        AND hidden_at IS NULL
      LIMIT 1`
   )
     .bind(id)
-    .first<{ id: string; creator_id: string }>();
+    .first<{ id: string; creator_id: string; media_operation_token: string }>();
   if (!artwork) {
     return context.json({ message: "Artwork not found" }, 404);
   }
@@ -19704,11 +19268,38 @@ app.put("/api/artworks/:id/images/order", async (context) => {
   }
 
   if (!unchanged) {
-    await db.batch([
+    const mediaOperationToken = newMediaOperationToken();
+    await createCrossUserStaffAuditIntent(db, user, artwork.creator_id, {
+      action: "artwork.image_reorder",
+      targetType: "artwork",
+      targetId: id,
+      summary: `Reorder images for artwork ${id}.`,
+      metadata: {
+        imageCount: images.length,
+        previousImageIds: currentOrder,
+        imageIds: parsed.data.imageIds,
+        previousCoverImageId: currentOrder[0] ?? null,
+        coverImageId: parsed.data.imageIds[0] ?? null
+      }
+    });
+    const reorderResults = await db.batch([
+      db
+        .prepare(
+          `UPDATE artworks
+           SET media_operation_token = ?
+           WHERE id = ? AND media_operation_token = ?`
+        )
+        .bind(mediaOperationToken, id, artwork.media_operation_token),
       ...parsed.data.imageIds.map((imageId, position) =>
         db.prepare(
-          "UPDATE artwork_images SET position = ? WHERE artwork_id = ? AND id = ?"
-        ).bind(position, id, imageId)
+          `UPDATE artwork_images
+           SET position = ?
+           WHERE artwork_id = ?
+             AND id = ?
+             AND EXISTS (
+               SELECT 1 FROM artworks WHERE id = ? AND media_operation_token = ?
+             )`
+        ).bind(position, id, imageId, id, mediaOperationToken)
       ),
       db.prepare(
         `UPDATE artworks
@@ -19717,16 +19308,20 @@ app.put("/api/artworks/:id/images/order", async (context) => {
              width = ?,
              height = ?,
              dominant_color = ?
-         WHERE id = ?`
+         WHERE id = ? AND media_operation_token = ?`
       ).bind(
         cover.image_url,
         mediaThumbnailUrl(cover.image_url || cover.thumbnail_url),
         cover.width,
         cover.height,
         cover.dominant_color,
-        id
+        id,
+        mediaOperationToken
       )
     ]);
+    if ((reorderResults[0]?.meta.changes ?? 0) === 0) {
+      return context.json({ message: "Artwork images changed. Reload and try again." }, 409);
+    }
   }
 
   const updated = await getArtworkFromD1(db, id, user);
@@ -19772,14 +19367,14 @@ app.put("/api/artworks/:id/images/:imageId", async (context) => {
   }
 
   const artwork = await db.prepare(
-    `SELECT id, creator_id, title
+    `SELECT id, creator_id, title, media_operation_token
      FROM artworks
      WHERE id = ?
        AND hidden_at IS NULL
      LIMIT 1`
   )
     .bind(id)
-    .first<{ id: string; creator_id: string; title: string }>();
+    .first<{ id: string; creator_id: string; title: string; media_operation_token: string }>();
   if (!artwork) {
     return context.json({ message: "Artwork not found" }, 404);
   }
@@ -19809,6 +19404,14 @@ app.put("/api/artworks/:id/images/:imageId", async (context) => {
     return context.json({ message: "Artwork image not found." }, 404);
   }
 
+  const requestSizeError = multipartRequestSizeError(
+    context,
+    maxUploadBytes,
+    "Artwork image uploads must be 10 MB or smaller."
+  );
+  if (requestSizeError) {
+    return requestSizeError;
+  }
   const body = await context.req.parseBody({ all: true });
   const files = normalizeUploadFiles(body.files ?? body.file);
   if (files.length !== 1) {
@@ -19833,30 +19436,101 @@ app.put("/api/artworks/:id/images/:imageId", async (context) => {
   }
 
   const objectKey = `artworks/${id}/${imageId}-${crypto.randomUUID().replaceAll("-", "")}.${extension}`;
-  const objectUrl = artworkMediaUrl(objectKey, context.env);
-  await context.env.ARTWORKS.put(objectKey, bytes, {
-    httpMetadata: {
-      contentType: metadata.contentType
-    },
-    customMetadata: {
-      artworkId: id,
-      imageId,
+  const objectUrl = artworkMediaUrl(objectKey);
+  await createCrossUserStaffAuditIntent(db, user, artwork.creator_id, {
+    action: "artwork.image_replace",
+    targetType: "artwork",
+    targetId: id,
+    summary: `Replace an image in artwork "${artwork.title}".`,
+    metadata: {
       title: artwork.title,
-      width: String(metadata.width),
-      height: String(metadata.height)
+      imageId,
+      previousWidth: image.width,
+      previousHeight: image.height,
+      width: metadata.width,
+      height: metadata.height
     }
   });
+  await queueMediaCleanupJobs(db, [objectKey], mediaCleanupIntentDelaySeconds);
+  try {
+    await context.env.ARTWORKS.put(objectKey, bytes, {
+      httpMetadata: {
+        contentType: metadata.contentType
+      },
+      customMetadata: {
+        artworkId: id,
+        imageId,
+        title: artwork.title,
+        width: String(metadata.width),
+        height: String(metadata.height)
+      }
+    });
+  } catch (error) {
+    await expediteMediaCleanupJobs(db, [objectKey]).catch(() => undefined);
+    await deleteQueuedMediaKeys(db, context.env.ARTWORKS, [objectKey]);
+    throw error;
+  }
 
+  const replacedMediaKeys = uniqueManagedMediaKeys(
+    [image.image_url, image.thumbnail_url].map(mediaKeyFromUrl).filter(Boolean)
+  );
+  const mediaOperationToken = newMediaOperationToken();
   const updateStatements = [
+    db
+      .prepare(
+        `UPDATE artworks
+         SET media_operation_token = ?
+         WHERE id = ?
+           AND media_operation_token = ?
+           AND ${activeMediaCleanupIntentsSql(1)}`
+      )
+      .bind(mediaOperationToken, id, artwork.media_operation_token, objectKey, 1),
     db.prepare(
       `UPDATE artwork_images
-       SET image_url = ?,
+       SET object_key = ?,
+           image_url = ?,
            thumbnail_url = ?,
            width = ?,
            height = ?,
            dominant_color = ?
        WHERE artwork_id = ?
-         AND id = ?`
+         AND id = ?
+         AND image_url = ?
+         AND position = ?
+         AND EXISTS (
+           SELECT 1 FROM artworks WHERE id = ? AND media_operation_token = ?
+         )`
+    ).bind(
+      objectKey,
+      objectUrl,
+      mediaThumbnailUrl(objectUrl),
+      metadata.width,
+      metadata.height,
+      metadata.dominantColor,
+      id,
+      imageId,
+      image.image_url,
+      image.position,
+      id,
+      mediaOperationToken
+    ),
+    db.prepare(
+      `UPDATE artworks
+       SET image_url = ?,
+           thumbnail_url = ?,
+           width = ?,
+           height = ?,
+           dominant_color = ?
+       WHERE id = ?
+         AND media_operation_token = ?
+         AND EXISTS (
+           SELECT 1
+           FROM artwork_images
+           WHERE artwork_id = ?
+             AND id = ?
+             AND image_url = ?
+             AND position = 0
+         )`
     ).bind(
       objectUrl,
       mediaThumbnailUrl(objectUrl),
@@ -19864,42 +19538,63 @@ app.put("/api/artworks/:id/images/:imageId", async (context) => {
       metadata.height,
       metadata.dominantColor,
       id,
-      imageId
-    )
-  ];
-  if (image.position === 0) {
-    updateStatements.push(
-      db.prepare(
-        `UPDATE artworks
-         SET image_url = ?,
-             thumbnail_url = ?,
-             width = ?,
-             height = ?,
-             dominant_color = ?
-         WHERE id = ?`
-      ).bind(
-        objectUrl,
-        mediaThumbnailUrl(objectUrl),
-        metadata.width,
-        metadata.height,
-        metadata.dominantColor,
-        id
+      mediaOperationToken,
+      id,
+      imageId,
+      objectUrl
+    ),
+    ...replacedMediaKeys.map((key) =>
+      db
+        .prepare(
+          `INSERT INTO media_cleanup_jobs
+            (object_key, not_before, attempts, last_error, created_at, updated_at)
+           SELECT ?, ${d1IsoNowSql}, 0, NULL, ${d1IsoNowSql}, ${d1IsoNowSql}
+           WHERE EXISTS (
+             SELECT 1
+             FROM artwork_images
+             WHERE artwork_id = ? AND id = ? AND image_url = ?
+               AND EXISTS (
+                 SELECT 1 FROM artworks WHERE id = ? AND media_operation_token = ?
+               )
+           )
+           ON CONFLICT(object_key) DO UPDATE SET
+             not_before = ${d1IsoNowSql},
+             updated_at = ${d1IsoNowSql}`
+        )
+        .bind(key, id, imageId, objectUrl, id, mediaOperationToken)
+    ),
+    db
+      .prepare(
+        `DELETE FROM media_cleanup_jobs
+         WHERE object_key = ?
+           AND EXISTS (
+             SELECT 1
+             FROM artwork_images
+             WHERE artwork_id = ? AND id = ? AND image_url = ?
+               AND EXISTS (
+                 SELECT 1 FROM artworks WHERE id = ? AND media_operation_token = ?
+               )
+           )`
       )
-    );
+      .bind(objectKey, id, imageId, objectUrl, id, mediaOperationToken)
+  ];
+
+  let updateResults: D1Result[];
+  try {
+    updateResults = await db.batch(updateStatements);
+  } catch (error) {
+    await expediteMediaCleanupJobs(db, [objectKey]).catch(() => undefined);
+    throw error;
   }
-
-  await db.batch(updateStatements);
-
-  const mediaKeys = new Set(
-    [image.image_url, image.thumbnail_url].map(mediaKeyFromUrl).filter(Boolean)
-  );
-  await Promise.all(
-    Array.from(mediaKeys).map((key) =>
-      context.env.ARTWORKS?.delete(key).catch((error) => {
-        console.warn("Unable to delete replaced artwork image object", key, error);
-      })
-    )
-  );
+  if (
+    (updateResults[0]?.meta.changes ?? 0) === 0 ||
+    (updateResults[1]?.meta.changes ?? 0) === 0
+  ) {
+    await expediteMediaCleanupJobs(db, [objectKey]).catch(() => undefined);
+    await deleteQueuedMediaKeys(db, context.env.ARTWORKS, [objectKey]);
+    return context.json({ message: "Artwork image changed during upload. Reload and try again." }, 409);
+  }
+  await deleteQueuedMediaKeys(db, context.env.ARTWORKS, replacedMediaKeys);
 
   const updated = await getArtworkFromD1(db, id, user);
   if (!updated) {
@@ -19942,14 +19637,14 @@ app.delete("/api/artworks/:id/images/:imageId", async (context) => {
   }
 
   const artwork = await db.prepare(
-    `SELECT id, creator_id
+    `SELECT id, creator_id, media_operation_token
      FROM artworks
      WHERE id = ?
        AND hidden_at IS NULL
      LIMIT 1`
   )
     .bind(id)
-    .first<{ id: string; creator_id: string }>();
+    .first<{ id: string; creator_id: string; media_operation_token: string }>();
   if (!artwork) {
     return context.json({ message: "Artwork not found" }, 404);
   }
@@ -19961,6 +19656,7 @@ app.delete("/api/artworks/:id/images/:imageId", async (context) => {
     `SELECT
        id,
        artwork_id,
+       object_key,
        image_url,
        thumbnail_url,
        width,
@@ -19983,51 +19679,106 @@ app.delete("/api/artworks/:id/images/:imageId", async (context) => {
   if (!image) {
     return context.json({ message: "Artwork image not found." }, 404);
   }
-  const remainingImages = images.filter((item) => item.id !== imageId);
-  const cover = remainingImages[0];
-  if (!cover) {
-    return context.json({ message: "Artwork must keep at least one image." }, 400);
-  }
-
-  const mediaKeys = new Set(
+  const mediaKeys = uniqueManagedMediaKeys(
     [image.image_url, image.thumbnail_url].map(mediaKeyFromUrl).filter(Boolean)
   );
-  if (context.env.ARTWORKS) {
-    await Promise.all(
-      Array.from(mediaKeys).map((key) =>
-        context.env.ARTWORKS?.delete(key).catch((error) => {
-          console.warn("Unable to delete artwork image object", key, error);
-        })
+  const mediaOperationToken = newMediaOperationToken();
+  const deleteStatements = [
+    db
+      .prepare(
+        `UPDATE artworks
+         SET media_operation_token = ?
+         WHERE id = ?
+           AND media_operation_token = ?
+           AND EXISTS (
+             SELECT 1
+             FROM artwork_images
+             WHERE artwork_id = ? AND id = ? AND image_url = ? AND position = ?
+           )
+           AND (SELECT COUNT(*) FROM artwork_images WHERE artwork_id = ?) > 1`
       )
-    );
-  }
-
-  await db.batch([
-    db.prepare("DELETE FROM artwork_images WHERE artwork_id = ? AND id = ?").bind(id, imageId),
-    ...remainingImages.map((remainingImage, position) =>
-      db.prepare("UPDATE artwork_images SET position = ? WHERE artwork_id = ? AND id = ?").bind(
-        position,
+      .bind(
+        mediaOperationToken,
         id,
-        remainingImage.id
-      )
+        artwork.media_operation_token,
+        id,
+        imageId,
+        image.image_url,
+        image.position,
+        id
+      ),
+    ...mediaKeys.map((key) =>
+      db
+        .prepare(
+          `INSERT INTO media_cleanup_jobs
+            (object_key, not_before, attempts, last_error, created_at, updated_at)
+           SELECT ?, ${d1IsoNowSql}, 0, NULL, ${d1IsoNowSql}, ${d1IsoNowSql}
+           WHERE EXISTS (
+             SELECT 1 FROM artworks WHERE id = ? AND media_operation_token = ?
+           )
+           ON CONFLICT(object_key) DO UPDATE SET
+             not_before = ${d1IsoNowSql},
+             updated_at = ${d1IsoNowSql}`
+        )
+        .bind(key, id, mediaOperationToken)
     ),
+    db
+      .prepare(
+        `DELETE FROM artwork_images
+         WHERE artwork_id = ?
+           AND id = ?
+           AND image_url = ?
+           AND position = ?
+           AND EXISTS (
+             SELECT 1 FROM artworks WHERE id = ? AND media_operation_token = ?
+           )`
+      )
+      .bind(id, imageId, image.image_url, image.position, id, mediaOperationToken),
+    db
+      .prepare(
+        `UPDATE artwork_images
+         SET position = position - 1
+         WHERE artwork_id = ?
+           AND position > ?
+           AND EXISTS (
+             SELECT 1 FROM artworks WHERE id = ? AND media_operation_token = ?
+           )`
+      )
+      .bind(id, image.position, id, mediaOperationToken),
     db.prepare(
       `UPDATE artworks
-       SET image_url = ?,
-           thumbnail_url = ?,
-           width = ?,
-           height = ?,
-           dominant_color = ?
-       WHERE id = ?`
-    ).bind(
-      cover.image_url,
-      mediaThumbnailUrl(cover.image_url || cover.thumbnail_url),
-      cover.width,
-      cover.height,
-      cover.dominant_color,
-      id
-    )
-  ]);
+       SET (image_url, thumbnail_url, width, height, dominant_color) = (
+         SELECT image_url, thumbnail_url, width, height, dominant_color
+         FROM artwork_images
+         WHERE artwork_id = ?
+         ORDER BY position, id
+         LIMIT 1
+       )
+      WHERE id = ? AND media_operation_token = ?`
+    ).bind(id, id, mediaOperationToken)
+  ];
+  await createCrossUserStaffAuditIntent(db, user, artwork.creator_id, {
+    action: "artwork.image_delete",
+    targetType: "artwork",
+    targetId: id,
+    summary: `Delete an image from artwork ${id}.`,
+    metadata: {
+      imageId,
+      position: image.position,
+      previousImageCount: images.length
+    }
+  });
+  const deleteResults = await db.batch(deleteStatements);
+  const imageDeleteResult = deleteResults[mediaKeys.length + 1];
+  if (
+    (deleteResults[0]?.meta.changes ?? 0) === 0 ||
+    (imageDeleteResult?.meta.changes ?? 0) === 0
+  ) {
+    return context.json({ message: "Artwork images changed. Reload and try again." }, 409);
+  }
+  if (context.env.ARTWORKS) {
+    await deleteQueuedMediaKeys(db, context.env.ARTWORKS, mediaKeys);
+  }
 
   const updated = await getArtworkFromD1(db, id, user);
   if (!updated) {
@@ -20071,47 +19822,6 @@ app.post("/api/artworks/:id/like", async (context) => {
     return csrfError;
   }
 
-  const artworkExists = await context.env.DB.prepare(
-    `SELECT id, creator_id, title, mature, mature_rating, visibility
-     FROM artworks
-     WHERE id = ?
-       AND hidden_at IS NULL
-     LIMIT 1`
-  )
-    .bind(id)
-    .first<{
-      id: string;
-      creator_id: string;
-      title: string;
-      mature: number;
-      mature_rating: string | null;
-      visibility: string | null;
-    }>();
-  if (!artworkExists) {
-    return context.json({ message: "Artwork not found" }, 404);
-  }
-  if (
-    !canViewDirectArtworkVisibility(
-      asArtworkVisibility(artworkExists.visibility),
-      artworkExists.creator_id,
-      user
-    )
-  ) {
-    return context.json({ message: "Artwork not found" }, 404);
-  }
-  if (!(await canViewCreatorProfile(context.env.DB, artworkExists.creator_id, user))) {
-    return context.json({ message: "Artwork not found" }, 404);
-  }
-  if (await userBlockedPair(context.env.DB, user.id, artworkExists.creator_id)) {
-    return context.json({ message: "Artwork not found" }, 404);
-  }
-  if (
-    (Boolean(artworkExists.mature) || asMatureRating(artworkExists.mature_rating) !== "general") &&
-    !matureAccessFor(context, user).allowed
-  ) {
-    return context.json({ message: "Artwork not found" }, 404);
-  }
-
   const existing = await context.env.DB.prepare(
     `SELECT artwork_id
      FROM artwork_likes
@@ -20121,6 +19831,10 @@ app.post("/api/artworks/:id/like", async (context) => {
   )
     .bind(user.id, id)
     .first<{ artwork_id: string }>();
+  const artworkExists = existing ? undefined : await getArtworkInteractionTarget(context, id, user);
+  if (!existing && !artworkExists) {
+    return context.json({ message: "Artwork not found" }, 404);
+  }
 
   let likeAdded = false;
   try {
@@ -20148,25 +19862,25 @@ app.post("/api/artworks/:id/like", async (context) => {
           .run();
         await awardArtworkLikeSiteCredits(
           context.env.DB,
-          artworkExists.creator_id,
+          artworkExists!.creator_id,
           user.id,
-          artworkExists.id
+          artworkExists!.id
         );
       }
     }
     if (likeAdded) {
       await createNotification(context.env.DB, {
-        userId: artworkExists.creator_id,
+        userId: artworkExists!.creator_id,
         actorUserId: user.id,
         type: "like",
-        artworkId: artworkExists.id,
-        message: `${user.displayName} liked "${artworkExists.title}".`
+        artworkId: artworkExists!.id,
+        message: `${user.displayName} liked "${artworkExists!.title}".`
       });
       await createActivityEvent(context.env.DB, {
         actorUserId: user.id,
         type: "like",
-        artworkId: artworkExists.id,
-        message: `${user.displayName} liked "${artworkExists.title}".`
+        artworkId: artworkExists!.id,
+        message: `${user.displayName} liked "${artworkExists!.title}".`
       });
     }
     const updated = await getArtworkFromD1(context.env.DB, id, user);
@@ -20174,6 +19888,14 @@ app.post("/api/artworks/:id/like", async (context) => {
       return context.json({
         artwork: updated.artwork,
         message: existing ? "Like removed." : "Artwork liked."
+      });
+    }
+    if (existing) {
+      return context.json({
+        artwork: null,
+        artworkId: id,
+        removed: true,
+        message: "Like removed."
       });
     }
   } catch (error) {
@@ -20218,44 +19940,8 @@ app.post("/api/artworks/:id/comments", async (context) => {
     return context.json({ message: turnstile.message }, 403);
   }
 
-  const artwork = await context.env.DB.prepare(
-    `SELECT id, creator_id, title, mature, mature_rating, visibility
-     FROM artworks
-     WHERE id = ?
-       AND hidden_at IS NULL
-     LIMIT 1`
-  )
-    .bind(id)
-    .first<{
-      id: string;
-      creator_id: string;
-      title: string;
-      mature: number;
-      mature_rating: string | null;
-      visibility: string | null;
-    }>();
+  const artwork = await getArtworkInteractionTarget(context, id, user);
   if (!artwork) {
-    return context.json({ message: "Artwork not found" }, 404);
-  }
-  if (
-    !canViewDirectArtworkVisibility(
-      asArtworkVisibility(artwork.visibility),
-      artwork.creator_id,
-      user
-    )
-  ) {
-    return context.json({ message: "Artwork not found" }, 404);
-  }
-  if (!(await canViewCreatorProfile(context.env.DB, artwork.creator_id, user))) {
-    return context.json({ message: "Artwork not found" }, 404);
-  }
-  if (
-    (Boolean(artwork.mature) || asMatureRating(artwork.mature_rating) !== "general") &&
-    !matureAccessFor(context, user).allowed
-  ) {
-    return context.json({ message: "Artwork not found" }, 404);
-  }
-  if (await userBlockedPair(context.env.DB, user.id, artwork.creator_id)) {
     return context.json({ message: "Artwork not found" }, 404);
   }
 
@@ -20387,6 +20073,17 @@ app.delete("/api/comments/:id", async (context) => {
     return context.json({ message: "You cannot delete this comment." }, 403);
   }
 
+  await createCrossUserStaffAuditIntent(context.env.DB, user, comment.user_id, {
+    action: "comment.delete",
+    targetType: "comment",
+    targetId: id,
+    summary: `Delete a comment on artwork "${comment.artwork_title}".`,
+    metadata: {
+      artworkId: comment.artwork_id,
+      artworkTitle: comment.artwork_title,
+      artworkOwnerId: comment.artwork_creator_id
+    }
+  });
   await context.env.DB.batch([
     context.env.DB.prepare(
       "UPDATE comments SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
@@ -20480,6 +20177,16 @@ app.put("/api/comments/:id", async (context) => {
     return context.json({ message: "You can only edit your own comments." }, 403);
   }
 
+  await createCrossUserStaffAuditIntent(context.env.DB, user, comment.user_id, {
+    action: "comment.update",
+    targetType: "comment",
+    targetId: id,
+    summary: `Update comment ${id}.`,
+    metadata: {
+      artworkId: comment.artwork_id,
+      artworkOwnerId: comment.artwork_creator_id
+    }
+  });
   await context.env.DB.prepare(
     "UPDATE comments SET body = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
   )
@@ -20533,12 +20240,9 @@ app.post("/api/comments/:id/report", async (context) => {
   const comment = await context.env.DB.prepare(
     `SELECT
       comments.id,
+      comments.artwork_id,
       comments.user_id,
-      comments.body,
-      artworks.creator_id,
-      artworks.mature,
-      artworks.mature_rating,
-      artworks.visibility
+      comments.body
      FROM comments
      JOIN artworks ON artworks.id = comments.artwork_id
      WHERE comments.id = ?
@@ -20549,41 +20253,21 @@ app.post("/api/comments/:id/report", async (context) => {
     .bind(id)
     .first<{
       id: string;
+      artwork_id: string;
       user_id: string | null;
       body: string;
-      creator_id: string;
-      mature: number;
-      mature_rating: string | null;
-      visibility: string | null;
     }>();
   if (!comment) {
     return context.json({ message: "Comment not found." }, 404);
   }
-  if (
-    !canViewDirectArtworkVisibility(
-      asArtworkVisibility(comment.visibility),
-      comment.creator_id,
-      user
-    )
-  ) {
-    return context.json({ message: "Comment not found." }, 404);
-  }
-  if (!(await canViewCreatorProfile(context.env.DB, comment.creator_id, user))) {
+  const artwork = await getArtworkInteractionTarget(context, comment.artwork_id, user);
+  if (!artwork) {
     return context.json({ message: "Comment not found." }, 404);
   }
   if (comment.user_id === user.id) {
     return context.json({ message: "You cannot report your own comment." }, 400);
   }
   if (comment.user_id && (await userBlockedPair(context.env.DB, user.id, comment.user_id))) {
-    return context.json({ message: "Comment not found." }, 404);
-  }
-  if (await userBlockedPair(context.env.DB, user.id, comment.creator_id)) {
-    return context.json({ message: "Comment not found." }, 404);
-  }
-  if (
-    (Boolean(comment.mature) || asMatureRating(comment.mature_rating) !== "general") &&
-    !matureAccessFor(context, user).allowed
-  ) {
     return context.json({ message: "Comment not found." }, 404);
   }
 
@@ -20649,51 +20333,17 @@ app.post("/api/artworks/:id/bookmark", async (context) => {
   }
   const visibility = parsed.data.visibility ?? user.bookmarkDefaultVisibility;
 
-  const artworkExists = await context.env.DB.prepare(
-    `SELECT id, creator_id, mature, mature_rating, visibility
-     FROM artworks
-     WHERE id = ?
-       AND hidden_at IS NULL
-     LIMIT 1`
-  )
-    .bind(id)
-    .first<{
-      id: string;
-      creator_id: string;
-      mature: number;
-      mature_rating: string | null;
-      visibility: string | null;
-    }>();
-  if (!artworkExists) {
-    return context.json({ message: "Artwork not found" }, 404);
-  }
-  if (
-    !canViewDirectArtworkVisibility(
-      asArtworkVisibility(artworkExists.visibility),
-      artworkExists.creator_id,
-      user
-    )
-  ) {
-    return context.json({ message: "Artwork not found" }, 404);
-  }
-  if (!(await canViewCreatorProfile(context.env.DB, artworkExists.creator_id, user))) {
-    return context.json({ message: "Artwork not found" }, 404);
-  }
-  if (await userBlockedPair(context.env.DB, user.id, artworkExists.creator_id)) {
-    return context.json({ message: "Artwork not found" }, 404);
-  }
-  if (
-    (Boolean(artworkExists.mature) || asMatureRating(artworkExists.mature_rating) !== "general") &&
-    !matureAccessFor(context, user).allowed
-  ) {
-    return context.json({ message: "Artwork not found" }, 404);
-  }
-
   const existing = await context.env.DB.prepare(
     "SELECT artwork_id FROM user_bookmarks WHERE user_id = ? AND artwork_id = ? LIMIT 1"
   )
     .bind(user.id, id)
     .first<{ artwork_id: string }>();
+  if (!existing || parsed.data.visibility) {
+    const artworkExists = await getArtworkInteractionTarget(context, id, user);
+    if (!artworkExists) {
+      return context.json({ message: "Artwork not found" }, 404);
+    }
+  }
 
   if (existing) {
     if (parsed.data.visibility) {
@@ -20725,6 +20375,9 @@ app.post("/api/artworks/:id/bookmark", async (context) => {
 
   const updated = await getArtworkFromD1(context.env.DB, id, user);
   if (!updated) {
+    if (existing && !parsed.data.visibility) {
+      return context.json({ artwork: null, artworkId: id, removed: true });
+    }
     return context.json({ message: "Artwork not found" }, 404);
   }
 
@@ -20759,10 +20412,17 @@ app.delete("/api/artworks/:id", async (context) => {
   }
 
   const artwork = await context.env.DB.prepare(
-    "SELECT id, creator_id, image_url, thumbnail_url FROM artworks WHERE id = ? LIMIT 1"
+    `SELECT id, creator_id, image_url, thumbnail_url, media_operation_token
+     FROM artworks WHERE id = ? LIMIT 1`
   )
     .bind(id)
-    .first<{ id: string; creator_id: string; image_url: string; thumbnail_url: string }>();
+    .first<{
+      id: string;
+      creator_id: string;
+      image_url: string;
+      thumbnail_url: string;
+      media_operation_token: string;
+    }>();
   if (!artwork) {
     return context.json({ message: "Artwork not found" }, 404);
   }
@@ -20771,42 +20431,117 @@ app.delete("/api/artworks/:id", async (context) => {
   }
 
   const imageRows = await context.env.DB.prepare(
-    "SELECT image_url, thumbnail_url FROM artwork_images WHERE artwork_id = ?"
+    "SELECT object_key, image_url, thumbnail_url FROM artwork_images WHERE artwork_id = ?"
   )
     .bind(id)
-    .all<{ image_url: string; thumbnail_url: string }>();
-  const mediaKeys = new Set(
+    .all<{ object_key: string | null; image_url: string; thumbnail_url: string }>();
+  const mediaKeys = uniqueManagedMediaKeys(
     [artwork.image_url, artwork.thumbnail_url, ...imageRows.results.flatMap((row) => [
+      row.object_key ?? "",
       row.image_url,
       row.thumbnail_url
     ])]
       .map(mediaKeyFromUrl)
       .filter(Boolean)
   );
-
-  if (context.env.ARTWORKS) {
-    await Promise.all(
-      Array.from(mediaKeys).map((key) =>
-        context.env.ARTWORKS?.delete(key).catch((error) => {
-          console.warn("Unable to delete artwork object", key, error);
-        })
+  const mediaOperationToken = newMediaOperationToken();
+  const guardedArtworkExistsSql =
+    "EXISTS (SELECT 1 FROM artworks WHERE id = ? AND media_operation_token = ?)";
+  const deleteStatements = [
+    context.env.DB
+      .prepare(
+        `UPDATE artworks
+         SET media_operation_token = ?
+         WHERE id = ? AND media_operation_token = ?`
       )
-    );
+      .bind(mediaOperationToken, id, artwork.media_operation_token),
+    context.env.DB
+      .prepare(
+        `INSERT INTO media_cleanup_jobs
+          (object_key, not_before, attempts, last_error, created_at, updated_at)
+         SELECT object_key, ${d1IsoNowSql}, 0, NULL, ${d1IsoNowSql}, ${d1IsoNowSql}
+         FROM artwork_images
+         WHERE artwork_id = ?
+           AND object_key IS NOT NULL
+           AND ${guardedArtworkExistsSql}
+         ON CONFLICT(object_key) DO UPDATE SET
+           not_before = ${d1IsoNowSql},
+           updated_at = ${d1IsoNowSql}`
+      )
+      .bind(id, id, mediaOperationToken),
+    ...mediaKeys.map((key) =>
+      context.env.DB!
+        .prepare(
+          `INSERT INTO media_cleanup_jobs
+            (object_key, not_before, attempts, last_error, created_at, updated_at)
+           SELECT ?, ${d1IsoNowSql}, 0, NULL, ${d1IsoNowSql}, ${d1IsoNowSql}
+           WHERE ${guardedArtworkExistsSql}
+           ON CONFLICT(object_key) DO UPDATE SET
+             not_before = ${d1IsoNowSql},
+             updated_at = ${d1IsoNowSql}`
+        )
+        .bind(key, id, mediaOperationToken)
+    ),
+    context.env.DB
+      .prepare(`DELETE FROM comments WHERE artwork_id = ? AND ${guardedArtworkExistsSql}`)
+      .bind(id, id, mediaOperationToken),
+    context.env.DB
+      .prepare(`DELETE FROM user_bookmarks WHERE artwork_id = ? AND ${guardedArtworkExistsSql}`)
+      .bind(id, id, mediaOperationToken),
+    context.env.DB
+      .prepare(
+        `UPDATE collections SET cover_artwork_id = NULL
+         WHERE cover_artwork_id = ? AND ${guardedArtworkExistsSql}`
+      )
+      .bind(id, id, mediaOperationToken),
+    context.env.DB
+      .prepare(`DELETE FROM collection_items WHERE artwork_id = ? AND ${guardedArtworkExistsSql}`)
+      .bind(id, id, mediaOperationToken),
+    context.env.DB
+      .prepare(
+        `UPDATE artwork_series SET cover_artwork_id = NULL
+         WHERE cover_artwork_id = ? AND ${guardedArtworkExistsSql}`
+      )
+      .bind(id, id, mediaOperationToken),
+    context.env.DB
+      .prepare(`DELETE FROM artwork_series_items WHERE artwork_id = ? AND ${guardedArtworkExistsSql}`)
+      .bind(id, id, mediaOperationToken),
+    context.env.DB
+      .prepare(`DELETE FROM artwork_tags WHERE artwork_id = ? AND ${guardedArtworkExistsSql}`)
+      .bind(id, id, mediaOperationToken),
+    context.env.DB
+      .prepare(`DELETE FROM artwork_search WHERE artwork_id = ? AND ${guardedArtworkExistsSql}`)
+      .bind(id, id, mediaOperationToken),
+    context.env.DB
+      .prepare(`DELETE FROM activity_events WHERE artwork_id = ? AND ${guardedArtworkExistsSql}`)
+      .bind(id, id, mediaOperationToken),
+    context.env.DB
+      .prepare(`DELETE FROM artwork_images WHERE artwork_id = ? AND ${guardedArtworkExistsSql}`)
+      .bind(id, id, mediaOperationToken),
+    context.env.DB
+      .prepare("DELETE FROM artworks WHERE id = ? AND media_operation_token = ?")
+      .bind(id, mediaOperationToken)
+  ];
+  await createCrossUserStaffAuditIntent(context.env.DB, user, artwork.creator_id, {
+    action: "artwork.delete",
+    targetType: "artwork",
+    targetId: id,
+    summary: `Delete artwork ${id}.`,
+    metadata: {
+      imageCount: imageRows.results.length,
+      managedMediaKeyCount: mediaKeys.length
+    }
+  });
+  const deleteResults = await context.env.DB.batch(deleteStatements);
+  if (
+    (deleteResults[0]?.meta.changes ?? 0) === 0 ||
+    (deleteResults.at(-1)?.meta.changes ?? 0) === 0
+  ) {
+    return context.json({ message: "Artwork changed. Reload and try again." }, 409);
   }
-
-  await context.env.DB.batch([
-    context.env.DB.prepare("DELETE FROM comments WHERE artwork_id = ?").bind(id),
-    context.env.DB.prepare("DELETE FROM user_bookmarks WHERE artwork_id = ?").bind(id),
-    context.env.DB.prepare("UPDATE collections SET cover_artwork_id = NULL WHERE cover_artwork_id = ?").bind(id),
-    context.env.DB.prepare("DELETE FROM collection_items WHERE artwork_id = ?").bind(id),
-    context.env.DB.prepare("UPDATE artwork_series SET cover_artwork_id = NULL WHERE cover_artwork_id = ?").bind(id),
-    context.env.DB.prepare("DELETE FROM artwork_series_items WHERE artwork_id = ?").bind(id),
-    context.env.DB.prepare("DELETE FROM artwork_tags WHERE artwork_id = ?").bind(id),
-    context.env.DB.prepare("DELETE FROM artwork_search WHERE artwork_id = ?").bind(id),
-    context.env.DB.prepare("DELETE FROM activity_events WHERE artwork_id = ?").bind(id),
-    context.env.DB.prepare("DELETE FROM artwork_images WHERE artwork_id = ?").bind(id),
-    context.env.DB.prepare("DELETE FROM artworks WHERE id = ?").bind(id)
-  ]);
+  if (context.env.ARTWORKS) {
+    await deleteQueuedMediaKeys(context.env.DB, context.env.ARTWORKS, mediaKeys);
+  }
 
   const responseUserRow = await getUserRowById(context.env.DB, user.id);
   const responseUser = responseUserRow ? currentUserFromRow(responseUserRow) : user;
@@ -20846,6 +20581,14 @@ app.post("/api/upload", async (context) => {
     return csrfError;
   }
 
+  const requestSizeError = multipartRequestSizeError(
+    context,
+    maxArtworkUploadTotalBytes,
+    "Artwork uploads must be 32 MB or smaller in total."
+  );
+  if (requestSizeError) {
+    return requestSizeError;
+  }
   const body = await context.req.parseBody({ all: true });
   const files = normalizeUploadFiles(body.files ?? body.file);
 
@@ -20879,6 +20622,9 @@ app.post("/api/upload", async (context) => {
   }
   if (files.length > maxUploadFiles) {
     return context.json({ message: `Upload ${maxUploadFiles} images or fewer.` }, 400);
+  }
+  if (artworkUploadTotalSize(files) > maxArtworkUploadTotalBytes) {
+    return context.json({ message: "Artwork uploads must be 32 MB or smaller in total." }, 413);
   }
   const storage = await getUserStorage(context.env.DB, user.id);
   if (!storage) {
@@ -20923,27 +20669,63 @@ app.post("/api/upload", async (context) => {
     user,
     publicArtworkReviewEnabled
   );
+  const uploadReservationId = await reserveArtworkUploadSlots(
+    context.env.DB,
+    user.id,
+    files.length
+  );
+  if (!uploadReservationId) {
+    const latestStorage = await getUserStorage(context.env.DB, user.id);
+    return context.json(
+      {
+        message: latestStorage
+          ? uploadStorageLimitMessage(latestStorage, files.length) ??
+            "Storage availability changed. Try the upload again."
+          : "Account storage could not be loaded."
+      },
+      409
+    );
+  }
 
-  for (const image of preparedImages) {
+  const pendingImages: PendingArtworkImage[] = preparedImages.map((image) => {
     const imageId = `img_${crypto.randomUUID().replaceAll("-", "")}`;
     const objectKey = `artworks/${id}/${imageId}.${image.extension}`;
-    const objectUrl = artworkMediaUrl(objectKey, context.env);
-    await context.env.ARTWORKS.put(objectKey, image.bytes, {
-      httpMetadata: {
-        contentType: image.contentType
-      },
-      customMetadata: {
-        artworkId: id,
-        imageId,
-        title: parsed.data.title,
-        width: String(image.width),
-        height: String(image.height)
-      }
-    });
+    return {
+      ...image,
+      imageId,
+      objectKey,
+      objectUrl: artworkMediaUrl(objectKey)
+    };
+  });
+  const storedObjectKeys = pendingImages.map((image) => image.objectKey);
+  await queueMediaCleanupJobs(
+    context.env.DB,
+    storedObjectKeys,
+    mediaCleanupIntentDelaySeconds
+  );
+  for (const image of pendingImages) {
+    try {
+      await context.env.ARTWORKS.put(image.objectKey, image.bytes, {
+        httpMetadata: {
+          contentType: image.contentType
+        },
+        customMetadata: {
+          artworkId: id,
+          imageId: image.imageId,
+          title: parsed.data.title,
+          width: String(image.width),
+          height: String(image.height)
+        }
+      });
+    } catch (error) {
+      await abandonArtworkUpload(context.env.DB, uploadReservationId, storedObjectKeys);
+      await deleteQueuedMediaKeys(context.env.DB, context.env.ARTWORKS, storedObjectKeys);
+      throw error;
+    }
     images.push({
-      id: imageId,
-      imageUrl: objectUrl,
-      thumbnailUrl: mediaThumbnailUrl(objectUrl),
+      id: image.imageId,
+      imageUrl: image.objectUrl,
+      thumbnailUrl: mediaThumbnailUrl(image.objectUrl),
       width: image.width,
       height: image.height,
       dominantColor: image.dominantColor,
@@ -20953,33 +20735,56 @@ app.post("/api/upload", async (context) => {
 
   const cover = images[0];
   if (!cover) {
+    await abandonArtworkUpload(context.env.DB, uploadReservationId, storedObjectKeys);
+    await deleteQueuedMediaKeys(context.env.DB, context.env.ARTWORKS, storedObjectKeys);
     return context.json({ message: "Artwork image could not be stored." }, 500);
   }
 
-  await context.env.DB.prepare(
-    `INSERT INTO creators (id, handle, display_name, avatar_url, bio)
-     VALUES (?, ?, ?, '', '')
-     ON CONFLICT(id) DO UPDATE SET
-       handle = excluded.handle,
-       display_name = excluded.display_name`
-  )
-    .bind(user.id, user.username, user.displayName)
-    .run();
+  try {
+    await context.env.DB.prepare(
+      `INSERT INTO creators (id, handle, display_name, avatar_url, bio)
+       VALUES (?, ?, ?, '', '')
+       ON CONFLICT(id) DO UPDATE SET
+         handle = excluded.handle,
+         display_name = excluded.display_name`
+    )
+      .bind(user.id, user.username, user.displayName)
+      .run();
+  } catch (error) {
+    await abandonArtworkUpload(context.env.DB, uploadReservationId, storedObjectKeys);
+    await deleteQueuedMediaKeys(context.env.DB, context.env.ARTWORKS, storedObjectKeys);
+    throw error;
+  }
 
-  const creatorRow = await context.env.DB.prepare(
-    `SELECT id, handle, display_name, avatar_url, bio, follower_count, following
-     FROM creators WHERE id = ? LIMIT 1`
-  )
-    .bind(user.id)
-    .first<{
-      id: string;
-      handle: string;
-      display_name: string;
-      avatar_url: string;
-      bio: string;
-      follower_count: number;
-      following: number;
-    }>();
+  let creatorRow: {
+    id: string;
+    handle: string;
+    display_name: string;
+    avatar_url: string;
+    bio: string;
+    follower_count: number;
+    following: number;
+  } | null;
+  try {
+    creatorRow = await context.env.DB.prepare(
+      `SELECT id, handle, display_name, avatar_url, bio, follower_count, following
+       FROM creators WHERE id = ? LIMIT 1`
+    )
+      .bind(user.id)
+      .first<{
+        id: string;
+        handle: string;
+        display_name: string;
+        avatar_url: string;
+        bio: string;
+        follower_count: number;
+        following: number;
+      }>();
+  } catch (error) {
+    await abandonArtworkUpload(context.env.DB, uploadReservationId, storedObjectKeys);
+    await deleteQueuedMediaKeys(context.env.DB, context.env.ARTWORKS, storedObjectKeys);
+    throw error;
+  }
 
   const creator: Creator = creatorRow
     ? {
@@ -21026,8 +20831,11 @@ app.post("/api/upload", async (context) => {
     visibility: parsed.data.visibility,
     reviewStatus
   };
+  const mediaOperationToken = newMediaOperationToken();
 
   const db = context.env.DB;
+  const uploadedArtworkExistsSql =
+    "EXISTS (SELECT 1 FROM artworks WHERE id = ? AND media_operation_token = ?)";
   const statements = [
     db.prepare(
       `INSERT INTO artworks (
@@ -21049,8 +20857,20 @@ app.post("/api/upload", async (context) => {
         mature,
         mature_rating,
         visibility,
-        review_status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        review_status,
+        media_operation_token
+      )
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      WHERE EXISTS (
+        SELECT 1
+        FROM artwork_upload_reservations
+        WHERE id = ?
+          AND user_id = ?
+          AND artwork_id IS NULL
+          AND image_count = ?
+          AND expires_at > ${d1IsoNowSql}
+      )
+        AND ${activeMediaCleanupIntentsSql(storedObjectKeys.length)}`
     ).bind(
       artwork.id,
       artwork.creator.id,
@@ -21070,13 +20890,20 @@ app.post("/api/upload", async (context) => {
       artwork.mature ? 1 : 0,
       artwork.matureRating,
       artwork.visibility,
-      artwork.reviewStatus
+      artwork.reviewStatus,
+      mediaOperationToken,
+      uploadReservationId,
+      user.id,
+      files.length,
+      ...storedObjectKeys,
+      storedObjectKeys.length
     ),
     ...artwork.images.map((image) =>
       db.prepare(
         `INSERT INTO artwork_images (
           id,
           artwork_id,
+          object_key,
           image_url,
           thumbnail_url,
           width,
@@ -21084,44 +20911,96 @@ app.post("/api/upload", async (context) => {
           dominant_color,
           position,
           created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        WHERE ${uploadedArtworkExistsSql}`
       ).bind(
         image.id,
         artwork.id,
+        mediaKeyFromUrl(image.imageUrl),
         image.imageUrl,
         image.thumbnailUrl,
         image.width,
         image.height,
         image.dominantColor,
         image.position,
-        artwork.createdAt
+        artwork.createdAt,
+        artwork.id,
+        mediaOperationToken
       )
     ),
-    ...artworkTagInsertStatements(db, artwork.id, artwork.tags),
-    artworkSearchInsertStatement(db, {
-      artworkId: artwork.id,
-      title: artwork.title,
-      caption: artwork.caption,
-      tags: artwork.tags,
-      creator: `${artwork.creator.displayName} ${artwork.creator.handle}`
-    })
+    ...artwork.tags.map((tag) =>
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO artwork_tags (artwork_id, tag)
+           SELECT ?, ?
+           WHERE ${uploadedArtworkExistsSql}`
+        )
+        .bind(artwork.id, tag, artwork.id, mediaOperationToken)
+    ),
+    db
+      .prepare(
+        `INSERT INTO artwork_search (artwork_id, title, caption, tags, creator)
+         SELECT ?, ?, ?, ?, ?
+         WHERE ${uploadedArtworkExistsSql}`
+      )
+      .bind(
+        artwork.id,
+        artwork.title,
+        artwork.caption,
+        artwork.tags.join(" "),
+        `${artwork.creator.displayName} ${artwork.creator.handle}`,
+        artwork.id,
+        mediaOperationToken
+      )
   ];
   if (artwork.visibility === "public" && artwork.reviewStatus === "approved") {
     statements.push(
       db.prepare(
         `INSERT INTO activity_events (id, actor_user_id, type, artwork_id, message, created_at)
-         VALUES (?, ?, 'publish', ?, ?, ?)`
+         SELECT ?, ?, 'publish', ?, ?, ?
+         WHERE ${uploadedArtworkExistsSql}`
       ).bind(
         `act_${crypto.randomUUID().replaceAll("-", "")}`,
         user.id,
         artwork.id,
         `${user.displayName} published "${artwork.title}".`,
-        artwork.createdAt
+        artwork.createdAt,
+        artwork.id,
+        mediaOperationToken
       )
     );
   }
+  statements.push(
+    ...storedObjectKeys.map((key) =>
+      db
+        .prepare(
+          `DELETE FROM media_cleanup_jobs
+           WHERE object_key = ?
+             AND ${uploadedArtworkExistsSql}`
+        )
+        .bind(key, artwork.id, mediaOperationToken)
+    ),
+    db
+      .prepare(
+        `DELETE FROM artwork_upload_reservations
+         WHERE id = ?
+           AND ${uploadedArtworkExistsSql}`
+      )
+      .bind(uploadReservationId, artwork.id, mediaOperationToken)
+  );
 
-  await context.env.DB.batch(statements);
+  try {
+    const insertResults = await context.env.DB.batch(statements);
+    if ((insertResults[0]?.meta.changes ?? 0) === 0) {
+      await abandonArtworkUpload(db, uploadReservationId, storedObjectKeys);
+      await deleteQueuedMediaKeys(db, context.env.ARTWORKS, storedObjectKeys);
+      return context.json({ message: "Upload reservation expired. Upload again." }, 409);
+    }
+  } catch (error) {
+    await abandonArtworkUpload(db, uploadReservationId, storedObjectKeys);
+    throw error;
+  }
 
   const responseUserRow = await getUserRowById(context.env.DB, user.id);
   const responseUser = responseUserRow ? currentUserFromRow(responseUserRow) : user;
@@ -21180,7 +21059,58 @@ const resolveArtworkMediaKey = async (context: AppContext, key: string) => {
 
 const mediaAccessForRequest = async (context: AppContext, key: string) => {
   if (key.startsWith("profiles/") && !key.includes("..")) {
-    return { cacheControl: publicMediaCacheControl };
+    if (!context.env.DB) {
+      return {
+        response: context.json({ message: "Object not found" }, 404),
+        cacheControl: protectedMediaCacheControl
+      };
+    }
+    const parts = key.split("/").filter(Boolean);
+    const profileUserId = parts.length === 3 ? parts[1] ?? "" : "";
+    if (!profileUserId) {
+      return {
+        response: context.json({ message: "Object not found" }, 404),
+        cacheControl: protectedMediaCacheControl
+      };
+    }
+    const viewer = await getCurrentUser(context.env.DB, context.req.raw);
+    const profile = await context.env.DB
+      .prepare(
+        `SELECT users.id, users.profile_visibility, users.suspended_at, creators.avatar_url
+         FROM users
+         JOIN creators ON creators.id = users.id
+         WHERE users.id = ?
+         LIMIT 1`
+      )
+      .bind(profileUserId)
+      .first<{
+        id: string;
+        profile_visibility: string;
+        suspended_at: string | null;
+        avatar_url: string;
+      }>();
+    if (
+      !profile ||
+      profile.suspended_at ||
+      mediaKeyFromUrl(profile.avatar_url) !== key ||
+      !canViewProfileVisibility(
+        asProfileVisibility(profile.profile_visibility),
+        profile.id,
+        viewer
+      ) ||
+      (viewer && (await userBlockedPair(context.env.DB, viewer.id, profile.id)))
+    ) {
+      return {
+        response: context.json({ message: "Object not found" }, 404),
+        cacheControl: protectedMediaCacheControl
+      };
+    }
+    return {
+      cacheControl:
+        !viewer && asProfileVisibility(profile.profile_visibility) === "public"
+          ? publicMediaCacheControl
+          : protectedMediaCacheControl
+    };
   }
   if (!key.startsWith("artworks/") || key.includes("..")) {
     return {
@@ -21200,7 +21130,14 @@ const mediaAccessForRequest = async (context: AppContext, key: string) => {
         artworks.visibility,
         artworks.review_status,
         artworks.hidden_at,
-        creator_user.profile_visibility
+        artworks.image_url,
+        creator_user.profile_visibility,
+        creator_user.suspended_at,
+        COALESCE((
+          SELECT json_group_array(artwork_images.image_url)
+          FROM artwork_images
+          WHERE artwork_images.artwork_id = artworks.id
+        ), '[]') AS image_urls_json
        FROM artworks
        JOIN users AS creator_user ON creator_user.id = artworks.creator_id
        WHERE artworks.id = ?
@@ -21215,9 +21152,31 @@ const mediaAccessForRequest = async (context: AppContext, key: string) => {
         visibility: string | null;
         review_status: string | null;
         hidden_at: string | null;
+        image_url: string;
         profile_visibility: string;
+        suspended_at: string | null;
+        image_urls_json: string;
       }>();
-    if (!artwork || artwork.hidden_at) {
+    if (!artwork || artwork.hidden_at || artwork.suspended_at) {
+      return {
+        response: context.json({ message: "Object not found" }, 404),
+        cacheControl: protectedMediaCacheControl
+      };
+    }
+    let artworkImageUrls: string[] = [];
+    try {
+      const parsed = JSON.parse(artwork.image_urls_json) as unknown;
+      if (Array.isArray(parsed)) {
+        artworkImageUrls = parsed.filter((value): value is string => typeof value === "string");
+      }
+    } catch {
+      artworkImageUrls = [];
+    }
+    if (
+      ![artwork.image_url, ...artworkImageUrls].some(
+        (imageUrl) => mediaKeyFromUrl(imageUrl) === key
+      )
+    ) {
       return {
         response: context.json({ message: "Object not found" }, 404),
         cacheControl: protectedMediaCacheControl
@@ -21278,15 +21237,83 @@ const mediaAccessForRequest = async (context: AppContext, key: string) => {
   };
 };
 
-const responseFromR2Object = (object: R2ObjectBody, cacheControl: string) => {
+const addMediaVaryHeaders = (headers: Headers) => {
+  const values = new Set(
+    (headers.get("vary") ?? "")
+      .split(",")
+      .map((value) => value.trim())
+      .filter(Boolean)
+  );
+  values.add("Cookie");
+  values.add("CF-IPCountry");
+  headers.set("vary", Array.from(values).join(", "));
+};
+
+const responseFromR2Object = (
+  object: R2Object | R2ObjectBody,
+  cacheControl: string,
+  etag = object.httpEtag
+) => {
   const headers = new Headers();
   object.writeHttpMetadata(headers);
-  headers.set("etag", object.httpEtag);
+  headers.set("etag", etag);
   headers.set("cache-control", cacheControl);
-  if (cacheControl === protectedMediaCacheControl) {
-    headers.set("vary", "Cookie, CF-IPCountry");
+  addMediaVaryHeaders(headers);
+  return new Response("body" in object ? object.body : null, {
+    status: "body" in object ? 200 : 304,
+    headers
+  });
+};
+
+const responseWithMediaCacheHeaders = (
+  response: Response,
+  cacheControl: string,
+  etag?: string
+) => {
+  const headers = new Headers(response.headers);
+  headers.set("cache-control", cacheControl);
+  if (etag) {
+    headers.set("etag", etag);
   }
-  return new Response(object.body, { headers });
+  addMediaVaryHeaders(headers);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers
+  });
+};
+
+const weakEtagValue = (etag: string) => etag.trim().replace(/^W\//i, "");
+
+const requestMatchesMediaEtag = (request: Request, etag: string) => {
+  const submitted = request.headers.get("if-none-match");
+  if (!submitted) {
+    return false;
+  }
+  const expected = weakEtagValue(etag);
+  return submitted
+    .split(",")
+    .some((candidate) => candidate.trim() === "*" || weakEtagValue(candidate) === expected);
+};
+
+const mediaVariantEtagVersion = 1;
+
+const mediaVariantEtag = async (key: string, variant: MediaVariant) =>
+  `W/"${variant}-${await sha256(
+    JSON.stringify({
+      version: mediaVariantEtagVersion,
+      key,
+      options: mediaVariantOptions[variant]
+    })
+  )}"`;
+
+const notModifiedMediaResponse = (cacheControl: string, etag: string) => {
+  const headers = new Headers({
+    "cache-control": cacheControl,
+    etag
+  });
+  addMediaVaryHeaders(headers);
+  return new Response(null, { status: 304, headers });
 };
 
 const streamMediaObject = async (
@@ -21295,40 +21322,58 @@ const streamMediaObject = async (
   variant?: MediaVariant
 ) => {
   if (!context.env.ARTWORKS) {
-    return context.json({ message: "R2 bucket is not bound" }, 404);
+    return context.json({ message: "R2 bucket is not bound." }, 503);
   }
 
   const resolvedKey = await resolveArtworkMediaKey(context, key);
   const access = await mediaAccessForRequest(context, resolvedKey);
   if (access.response) {
-    return access.response;
+    return responseWithMediaCacheHeaders(access.response, access.cacheControl);
+  }
+
+  const variantEtag = variant ? await mediaVariantEtag(resolvedKey, variant) : undefined;
+  if (
+    variantEtag &&
+    access.cacheControl === publicMediaCacheControl &&
+    requestMatchesMediaEtag(context.req.raw, variantEtag)
+  ) {
+    return notModifiedMediaResponse(access.cacheControl, variantEtag);
   }
 
   if (variant) {
-    const sourceUrl = new URL(`/media/${resolvedKey}`, context.req.url);
-    const resized = await fetch(sourceUrl.toString(), {
-      headers: context.req.raw.headers,
-      cf: {
-        image: mediaVariantOptions[variant]
-      }
-    });
-    if (resized.ok) {
-      const headers = new Headers(resized.headers);
-      headers.set("cache-control", access.cacheControl);
-      if (access.cacheControl === protectedMediaCacheControl) {
-        headers.set("vary", "Cookie, CF-IPCountry");
-      }
-      return new Response(resized.body, {
-        status: resized.status,
-        statusText: resized.statusText,
-        headers
+    try {
+      const sourceUrl = new URL(`/media/${resolvedKey}`, context.req.url);
+      const sourceHeaders = new Headers(context.req.raw.headers);
+      sourceHeaders.delete("if-none-match");
+      sourceHeaders.delete("if-modified-since");
+      const resized = await fetch(sourceUrl.toString(), {
+        headers: sourceHeaders,
+        cf: {
+          image: mediaVariantOptions[variant]
+        }
       });
+      if (resized.ok) {
+        return responseWithMediaCacheHeaders(resized, access.cacheControl, variantEtag);
+      }
+      if (resized.status >= 400 && resized.status < 500) {
+        return responseWithMediaCacheHeaders(resized, protectedMediaCacheControl);
+      }
+    } catch (error) {
+      console.warn("Unable to transform media object; serving the source object", error);
     }
   }
 
-  const object = await context.env.ARTWORKS.get(resolvedKey);
+  const object = await context.env.ARTWORKS.get(
+    resolvedKey,
+    access.cacheControl === publicMediaCacheControl
+      ? { onlyIf: context.req.raw.headers }
+      : undefined
+  );
   if (!object) {
-    return context.json({ message: "Object not found" }, 404);
+    return responseWithMediaCacheHeaders(
+      context.json({ message: "Object not found" }, 404),
+      protectedMediaCacheControl
+    );
   }
 
   return responseFromR2Object(object, access.cacheControl);
@@ -21355,6 +21400,12 @@ const indexHtmlResponse = async (context: AppContext, html: string) =>
   });
 
 const indexHtml = async (context: AppContext) => {
+  if (!context.env.ASSETS) {
+    return {
+      assetResponse: json({ message: "Static assets are not available." }, { status: 503 }),
+      html: ""
+    };
+  }
   const indexUrl = new URL("/", context.req.url);
   const assetResponse = await context.env.ASSETS.fetch(new Request(indexUrl, context.req.raw));
   if (!assetResponse.ok) {
@@ -21382,13 +21433,13 @@ const stripSeoMeta = (html: string) =>
     .replace(/\s*<link\s+rel="canonical"[^>]*>\s*/gi, "");
 
 const appUrlForPath = (context: AppContext, path: string) =>
-  new URL(path, context.env.PUBLIC_APP_URL).toString();
+  new URL(path, publicAppOrigin(context)).toString();
 
 const injectSeoMeta = (context: AppContext, html: string, meta: SeoMeta) => {
-  const appName = context.env.PUBLIC_APP_NAME;
+  const appName = publicAppName(context.env);
   const title = meta.title === appName ? appName : `${meta.title} · ${appName}`;
   const canonicalUrl = appUrlForPath(context, meta.path ?? context.req.path);
-  const imageUrl = meta.image ? new URL(meta.image, context.env.PUBLIC_APP_URL).toString() : "";
+  const imageUrl = meta.image ? new URL(meta.image, publicAppOrigin(context)).toString() : "";
   const imageMeta = imageUrl
     ? `<meta property="og:image" content="${escapeHtml(imageUrl)}" />
     <meta name="twitter:image" content="${escapeHtml(imageUrl)}" />`
@@ -21599,7 +21650,7 @@ const shellSeoForRequest = (context: AppContext): SeoMeta => {
     };
   }
   return {
-    title: context.env.PUBLIC_APP_NAME,
+    title: publicAppName(context.env),
     description:
       "NEHub is a Cloudflare-native community for illustrations, serialized fiction, creators, tags, and rankings.",
     path
@@ -21615,7 +21666,7 @@ async function appShellResponse(context: AppContext) {
 }
 
 app.get("/robots.txt", (context) => {
-  const baseUrl = context.env.PUBLIC_APP_URL.replace(/\/$/, "");
+  const baseUrl = publicAppOrigin(context);
   return new Response(
     [
       "User-agent: *",
@@ -21678,6 +21729,9 @@ app.get("/sitemap.xml", async (context) => {
          FROM artworks
          JOIN users AS creator_user ON creator_user.id = artworks.creator_id
          WHERE artworks.hidden_at IS NULL
+           AND creator_user.suspended_at IS NULL
+           AND artworks.mature = 0
+           AND artworks.mature_rating = 'general'
            AND COALESCE(artworks.visibility, 'public') = 'public'
            AND COALESCE(artworks.review_status, 'approved') = 'approved'
            AND creator_user.profile_visibility = 'public'
@@ -21697,6 +21751,9 @@ app.get("/sitemap.xml", async (context) => {
          FROM novels
          JOIN users AS creator_user ON creator_user.id = novels.creator_id
          WHERE novels.deleted_at IS NULL
+           AND creator_user.suspended_at IS NULL
+           AND novels.mature = 0
+           AND novels.mature_rating = 'general'
            AND COALESCE(novels.is_draft, 0) = 0
            AND COALESCE(novels.visibility, 'public') = 'public'
            AND creator_user.profile_visibility = 'public'
@@ -21794,7 +21851,7 @@ app.get("/novels/:id", async (context) => {
   let html = originalHtml;
   const fallbackNovel = fallbackNovels.find((novel) => novel.id === id);
   let metaNovel: Pick<Novel, "title" | "excerpt" | "creator" | "mature" | "matureRating"> | null =
-    fallbackNovel ?? null;
+    context.env.DB ? null : fallbackNovel ?? null;
 
   if (context.env.DB) {
     try {
@@ -21806,8 +21863,11 @@ app.get("/novels/:id", async (context) => {
           novels.mature,
           novels.mature_rating,
           novels.visibility,
+          novels.is_draft,
+          novels.deleted_at,
           novels.creator_id,
           creator_user.profile_visibility,
+          creator_user.suspended_at,
           creators.display_name AS creator_display_name,
           creators.handle AS creator_handle
          FROM novels
@@ -21824,13 +21884,20 @@ app.get("/novels/:id", async (context) => {
           mature: number | null;
           mature_rating: string | null;
           visibility: string | null;
+          is_draft: number | null;
+          deleted_at: string | null;
           creator_id: string;
           profile_visibility: string;
+          suspended_at: string | null;
           creator_display_name: string;
           creator_handle: string;
         }>();
-      if (
-        row &&
+      if (!row) {
+        metaNovel = fallbackNovel ?? null;
+      } else if (
+        !row.deleted_at &&
+        !row.is_draft &&
+        !row.suspended_at &&
         asNovelVisibility(row.visibility) === "public" &&
         canViewProfileVisibility(
           asProfileVisibility(row.profile_visibility),
@@ -21863,17 +21930,25 @@ app.get("/novels/:id", async (context) => {
   }
 
   if (metaNovel) {
+    const appName = publicAppName(context.env);
     const title = metaNovel.mature
-      ? `${matureRatingLabelForMeta(metaNovel.matureRating)} novel on ${context.env.PUBLIC_APP_NAME}`
+      ? `${matureRatingLabelForMeta(metaNovel.matureRating)} novel on ${appName}`
       : `${metaNovel.title} by ${metaNovel.creator.displayName}`;
     const description = metaNovel.mature
       ? "Open NEHub to read this work with your mature-content settings."
-      : metaNovel.excerpt || `Novel by ${metaNovel.creator.displayName} on ${context.env.PUBLIC_APP_NAME}.`;
+      : metaNovel.excerpt || `Novel by ${metaNovel.creator.displayName} on ${appName}.`;
     html = injectSeoMeta(context, html, {
       title,
       description,
       type: "article",
       robots: metaNovel.mature ? "noindex,follow" : "index,follow"
+    });
+  } else {
+    html = injectSeoMeta(context, html, {
+      title: "Novel",
+      description: "Open this novel in NEHub.",
+      type: "article",
+      robots: "noindex,follow"
     });
   }
 
@@ -21888,6 +21963,7 @@ app.get("/artworks/:id", async (context) => {
   }
 
   let html = await assetResponse.text();
+  let publicArtworkMetaInjected = false;
   if (context.env.DB) {
     try {
       const id = context.req.param("id");
@@ -21907,6 +21983,9 @@ app.get("/artworks/:id", async (context) => {
          JOIN creators ON creators.id = artworks.creator_id
          JOIN users AS creator_user ON creator_user.id = artworks.creator_id
          WHERE artworks.id = ?
+           AND artworks.hidden_at IS NULL
+           AND creator_user.suspended_at IS NULL
+           AND COALESCE(artworks.review_status, 'approved') = 'approved'
          LIMIT 1`
       )
         .bind(id)
@@ -21933,17 +22012,18 @@ app.get("/artworks/:id", async (context) => {
           undefined
         )
       ) {
+        const appName = publicAppName(context.env);
         const rating = asMatureRating(artwork.mature_rating);
         const mature = Boolean(artwork.mature) || rating !== "general";
         const title = mature
-          ? `${matureRatingLabelForMeta(rating)} artwork on ${context.env.PUBLIC_APP_NAME}`
+          ? `${matureRatingLabelForMeta(rating)} artwork on ${appName}`
           : `${artwork.title} by ${artwork.creator_display_name}`;
         const description = mature
           ? "Open NEHub to view this artwork with your mature-content settings."
-          : artwork.caption || `Artwork by ${artwork.creator_display_name} on ${context.env.PUBLIC_APP_NAME}.`;
+          : artwork.caption || `Artwork by ${artwork.creator_display_name} on ${appName}.`;
         const image = mature
           ? ""
-          : new URL(artwork.thumbnail_url, context.env.PUBLIC_APP_URL).toString();
+          : new URL(artwork.thumbnail_url, publicAppOrigin(context)).toString();
         html = injectSeoMeta(context, html, {
           title,
           description,
@@ -21951,10 +22031,20 @@ app.get("/artworks/:id", async (context) => {
           image,
           robots: mature ? "noindex,follow" : "index,follow"
         });
+        publicArtworkMetaInjected = true;
       }
     } catch (error) {
       console.warn("Unable to inject artwork metadata", error);
     }
+  }
+
+  if (!publicArtworkMetaInjected) {
+    html = injectSeoMeta(context, html, {
+      title: "Artwork",
+      description: "Open this artwork in NEHub.",
+      type: "article",
+      robots: "noindex,follow"
+    });
   }
 
   return new Response(html, {
@@ -21965,6 +22055,41 @@ app.get("/artworks/:id", async (context) => {
   });
 });
 
-app.notFound((context) => context.env.ASSETS.fetch(context.req.raw));
+app.notFound((context) => {
+  const path = context.req.path;
+  if (path === "/api" || path.startsWith("/api/")) {
+    return context.json({ message: "Not found." }, 404);
+  }
+  return context.env.ASSETS
+    ? context.env.ASSETS.fetch(context.req.raw)
+    : context.json({ message: "Not found." }, 404);
+});
 
-export default app;
+const worker: ExportedHandler<Bindings> = {
+  fetch: (request, env, executionContext) => app.fetch(request, env, executionContext),
+  scheduled: (_controller, env, executionContext) => {
+    if (!env.DB) {
+      return;
+    }
+    const tasks = [
+      pruneScheduledD1Rows(env.DB).catch((error) => {
+        console.warn("Unable to prune stale D1 rows", error);
+      }),
+      rotateStoredTotpCredentials(env.DB, env).catch((error) => {
+        console.warn("Unable to rotate stored TOTP credentials", error);
+      })
+    ];
+    if (env.ARTWORKS) {
+      tasks.push(
+        drainDueMediaCleanupJobs(env.DB, env.ARTWORKS).catch((error) => {
+          console.warn("Unable to drain media cleanup jobs", error);
+        })
+      );
+    }
+    executionContext.waitUntil(
+      Promise.all(tasks).then(() => undefined)
+    );
+  }
+};
+
+export default worker;

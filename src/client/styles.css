@@ -12404,3 +12404,431 @@ h1 {
     transition: none;
   }
 }
+
+/* Dark theme --------------------------------------------------------------- */
+
+html[data-theme="dark"] {
+  min-height: 100%;
+  color-scheme: dark;
+  background: #090713;
+}
+
+html[data-theme="dark"] {
+  --text: #d9e9f3;
+  --muted: #a9bdca;
+  --faint: #8298aa;
+  --line: rgba(199, 155, 255, 0.24);
+  --line-strong: rgba(255, 159, 196, 0.54);
+  --bg: #090713;
+  --surface: rgba(23, 17, 42, 0.88);
+  --surface-soft: #161126;
+  --ink: var(--text);
+  --pink: #ff9fc4;
+  --pink-dark: #ff7caf;
+  --pink-soft: rgba(255, 159, 196, 0.14);
+  --pink-strong: #ff9fc4;
+  --teal: #45f6ff;
+  --blue: #ff9fc4;
+  --blue-dark: #ff9fc4;
+  --purple: #f5eaff;
+  --lilac: #c79bff;
+  --cyan: #45f6ff;
+  --yellow: #ffd666;
+  --red: #ff6f8d;
+  --green: #50dfa0;
+  --focus-ring: #45f6ff;
+  --shadow: 0 16px 40px rgba(0, 0, 0, 0.34), 0 0 28px rgba(181, 126, 220, 0.1);
+  --sticker-shadow: 3px 3px 0 rgba(0, 0, 0, 0.32), 0 0 18px rgba(255, 159, 196, 0.14);
+}
+
+html[data-theme="dark"] body {
+  background:
+    radial-gradient(circle at 18% 12%, rgba(250, 158, 188, 0.2), transparent 30rem),
+    radial-gradient(circle at 82% 8%, rgba(0, 240, 255, 0.16), transparent 28rem),
+    radial-gradient(circle at 50% 85%, rgba(181, 126, 220, 0.18), transparent 34rem),
+    linear-gradient(180deg, #0d0818 0%, #090713 48%, #05040a 100%);
+  color: var(--text);
+}
+
+html[data-theme="dark"] body::before {
+  z-index: -2;
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.035) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.035) 1px, transparent 1px);
+  opacity: 1;
+  mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.9), rgba(0, 0, 0, 0.2));
+}
+
+html[data-theme="dark"] body::after {
+  position: fixed;
+  right: -8rem;
+  bottom: 6rem;
+  z-index: -1;
+  display: block;
+  color: rgba(0, 240, 255, 0.05);
+  font: 700 5rem/1 monospace;
+  letter-spacing: 0.12em;
+  white-space: nowrap;
+  pointer-events: none;
+  content: "01001110 01000101 01001000 01010101 01000010";
+  transform: rotate(-20deg);
+}
+
+html[data-theme="dark"] ::selection {
+  background: rgba(255, 159, 196, 0.36);
+  color: #ffffff;
+}
+
+html[data-theme="dark"] h1,
+html[data-theme="dark"] h2,
+html[data-theme="dark"] h3,
+html[data-theme="dark"] h4,
+html[data-theme="dark"] h5,
+html[data-theme="dark"] h6,
+html[data-theme="dark"] .panel-title {
+  color: var(--purple);
+  text-shadow: 0 0 18px rgba(181, 126, 220, 0.28);
+}
+
+html[data-theme="dark"] .global-header {
+  border-bottom-color: rgba(0, 240, 255, 0.24);
+  background: rgba(9, 7, 19, 0.78);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.28), 0 0 28px rgba(181, 126, 220, 0.12);
+}
+
+html[data-theme="dark"] .brand-mark {
+  border-color: rgba(255, 255, 255, 0.58);
+  color: #13091e;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12), 0 0 24px rgba(250, 158, 188, 0.34);
+  text-shadow: 1px 1px 0 rgba(255, 255, 255, 0.44);
+}
+
+html[data-theme="dark"] .brand-wordmark {
+  text-shadow: 0 0 14px rgba(255, 159, 196, 0.22);
+}
+
+html[data-theme="dark"] .main-nav button:not(.is-active):hover,
+html[data-theme="dark"] .menu-item:not(.is-active):hover,
+html[data-theme="dark"] .home-creator-row:hover {
+  background: rgba(255, 255, 255, 0.07);
+}
+
+html[data-theme="dark"] :is(
+  .searchbox,
+  .secondary-button,
+  .icon-button,
+  .bookmark-button,
+  .account-chip,
+  .rating-filter,
+  .filter-chip,
+  .tag-pill,
+  .tag-follow-button,
+  .home-rating-filter,
+  .home-filter-reset,
+  .home-feed-tab,
+  .home-ranking-link,
+  .home-section-action,
+  .illustrations-home .load-more-row .secondary-button
+) {
+  border-color: rgba(255, 255, 255, 0.16);
+  background: linear-gradient(135deg, rgba(255, 159, 196, 0.14), rgba(0, 240, 255, 0.09));
+  color: var(--purple);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 0 20px rgba(0, 240, 255, 0.06);
+}
+
+html[data-theme="dark"] :is(
+  .main-nav button.is-active,
+  .menu-item.is-active,
+  .page-frame.is-novel-section .menu-item.is-active,
+  .home-feed-tab.is-active,
+  .auth-tabs button.is-active,
+  .mobile-dock button.is-active
+) {
+  border-color: rgba(255, 159, 196, 0.34);
+  background: linear-gradient(135deg, rgba(255, 159, 196, 0.28), rgba(0, 240, 255, 0.15));
+  color: var(--purple);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 0 20px rgba(0, 240, 255, 0.1);
+}
+
+html[data-theme="dark"] .primary-button {
+  border-color: rgba(255, 255, 255, 0.58);
+  color: #160715;
+  box-shadow: 0 0 18px rgba(255, 159, 196, 0.24), 2px 2px 0 rgba(0, 0, 0, 0.34);
+}
+
+html[data-theme="dark"] .danger-button {
+  background: rgba(255, 111, 141, 0.1);
+}
+
+html[data-theme="dark"] :is(
+  .search-suggestions,
+  .notification-popover,
+  .security-code-dialog,
+  .auth-dialog,
+  .art-modal
+) {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: linear-gradient(145deg, rgba(23, 17, 42, 0.96), rgba(9, 7, 19, 0.96));
+  box-shadow: var(--shadow);
+}
+
+html[data-theme="dark"] :is(
+  .search-suggestions-header,
+  .search-suggestions section,
+  .search-suggestions button:hover,
+  .search-suggestions button:focus-visible,
+  .search-suggestions button[role="option"][aria-selected="true"]
+) {
+  border-color: rgba(255, 159, 196, 0.18);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+html[data-theme="dark"] :is(
+  .left-menu,
+  .page-frame.is-novel-section .left-menu,
+  .side-panel,
+  .illustration-hero,
+  .feed-state,
+  .spotlight-card,
+  .trend-card,
+  .feed-stat-panel,
+  .following-watch-strip,
+  .discovery-jump-card,
+  .art-card,
+  .novel-card,
+  .novels-hero,
+  .novel-detail-hero,
+  .novel-dedicated-page,
+  .dashboard-panel,
+  .status-card,
+  .metric-tile,
+  .analytics-auth-card,
+  .analytics-trend-panel,
+  .analytics-list-panel,
+  .settings-panel,
+  .policy-section,
+  .profile-hero,
+  .profile-follow-panel,
+  .collection-access-card,
+  .collection-folder-card,
+  .collection-detail-hero,
+  .notification-auth-card,
+  .notification-page-row,
+  .email-confirmation-card,
+  .discord-verification-card,
+  .ranking-panel,
+  .activity-panel,
+  .rail-summary-card,
+  .rail-empty-card,
+  .activity-transmission-card,
+  .activity-empty-card
+) {
+  border-color: rgba(255, 255, 255, 0.13);
+  background: linear-gradient(145deg, rgba(27, 20, 50, 0.9), rgba(10, 9, 23, 0.86));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), var(--shadow);
+}
+
+html[data-theme="dark"] :is(
+  .menu-item,
+  .page-frame.is-novel-section .menu-item,
+  .recent-row,
+  .admin-user-row,
+  .artwork-review-row,
+  .report-row,
+  .audit-log-row,
+  .tag-rule-row,
+  .collection-row,
+  .blocked-user-row,
+  .session-item,
+  .security-option,
+  .image-order-row,
+  .novel-order-row
+) {
+  border-color: rgba(255, 255, 255, 0.11);
+  background: rgba(255, 255, 255, 0.055);
+  color: var(--text);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+html[data-theme="dark"] :is(
+  .settings-form input,
+  .settings-form select,
+  .settings-form textarea,
+  .auth-form input,
+  .upload-form input,
+  .upload-form select,
+  .upload-form textarea,
+  .artwork-edit-form input,
+  .artwork-edit-form select,
+  .artwork-edit-form textarea,
+  .collection-create-form input,
+  .collection-page-create input,
+  .comment-form textarea,
+  .report-form select,
+  .report-form textarea,
+  .novel-import-panel input,
+  .novel-import-panel select,
+  .novel-import-panel textarea,
+  .novel-shelf-form input
+) {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(5, 4, 12, 0.64);
+  color: var(--text);
+}
+
+html[data-theme="dark"] :is(
+  .dashboard-summary-strip span,
+  .analytics-auth-strip span,
+  .artwork-detail-strip span,
+  .artwork-signal-strip,
+  .artwork-signal-strip span,
+  .collection-access-strip span,
+  .collection-detail-strip span,
+  .collection-summary-strip span,
+  .discovery-summary-strip span,
+  .drawer-stats-strip span,
+  .novel-detail-metrics span,
+  .novel-reader-strip,
+  .novel-reader-strip span,
+  .novel-summary-strip span,
+  .novels-hero-stats span,
+  .notification-summary-strip span,
+  .policy-quick-strip span,
+  .profile-summary-strip span,
+  .settings-account-strip,
+  .verification-ribbon span
+) {
+  border-color: rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.055);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+html[data-theme="dark"] :is(
+  .modal-detail,
+  .auth-panel,
+  .novel-card-content,
+  .novel-markdown-preview,
+  .novel-markdown-body pre,
+  .novel-markdown-preview pre
+) {
+  background: rgba(11, 9, 24, 0.94);
+}
+
+html[data-theme="dark"] :is(
+  .rail-summary-card strong,
+  .activity-transmission-card strong,
+  .home-art-card-meta span:last-child
+) {
+  color: var(--text);
+}
+
+html[data-theme="dark"] :is(
+  .image-count-badge,
+  .image-tag-badge,
+  .image-hover-action,
+  .rating-badge,
+  .modal-stat-pill,
+  .status-pill,
+  .mature-status
+) {
+  border-color: rgba(255, 255, 255, 0.16);
+  background: rgba(9, 7, 19, 0.78);
+  color: var(--purple);
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.28);
+}
+
+html[data-theme="dark"] :is(
+  .home-section-sticker,
+  .rank-number,
+  .ranking-card-rank,
+  .rail-summary-icon,
+  .activity-transmission-icon,
+  .activity-empty-icon,
+  .home-discovery-link-icon
+) {
+  color: #13091e;
+}
+
+html[data-theme="dark"] .illustrations-home {
+  --home-muted: #a9bdca;
+  --home-accent-ink: #ff9fc4;
+}
+
+html[data-theme="dark"] .illustrations-home::before {
+  background:
+    radial-gradient(circle at 8% 14%, rgba(250, 158, 188, 0.18) 0 28px, transparent 29px),
+    radial-gradient(circle at 93% 5%, rgba(0, 223, 238, 0.15) 0 42px, transparent 43px),
+    radial-gradient(circle at 80% 57%, rgba(181, 126, 220, 0.14) 0 19px, transparent 20px),
+    radial-gradient(circle at 18% 78%, rgba(255, 200, 0, 0.08) 0 13px, transparent 14px);
+}
+
+html[data-theme="dark"] :is(
+  .illustrations-home .mature-access-strip,
+  .home-feed-header,
+  .illustrations-home.is-following-feed .home-feed-header,
+  .illustrations-home .art-card.is-home-art-card,
+  .home-discovery-intro,
+  .home-discovery-group,
+  .home-discovery-link,
+  .illustrations-home .feed-state
+) {
+  border-color: rgba(255, 255, 255, 0.14);
+  background:
+    linear-gradient(135deg, rgba(255, 159, 196, 0.09), transparent 36%),
+    linear-gradient(145deg, rgba(27, 20, 50, 0.92), rgba(9, 8, 21, 0.88));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), var(--shadow);
+}
+
+html[data-theme="dark"] .home-feed-header::after {
+  border-color: rgba(199, 155, 255, 0.14);
+  background:
+    radial-gradient(circle at 34% 62%, rgba(255, 255, 255, 0.54) 0 4px, transparent 5px),
+    radial-gradient(circle at 57% 38%, rgba(0, 223, 238, 0.24) 0 8px, transparent 9px),
+    radial-gradient(circle at 62% 70%, rgba(250, 158, 188, 0.25) 0 19px, transparent 20px),
+    radial-gradient(circle at 50% 50%, rgba(181, 126, 220, 0.12), transparent 66%);
+}
+
+html[data-theme="dark"] .home-feed-title h1 {
+  color: var(--purple);
+  text-shadow: 0 0 24px rgba(181, 126, 220, 0.32);
+}
+
+html[data-theme="dark"] .home-diary-marker {
+  border-color: rgba(255, 159, 196, 0.52);
+  background: rgba(255, 159, 196, 0.14);
+  color: var(--purple);
+}
+
+html[data-theme="dark"] :is(
+  .illustrations-home .image-button,
+  .modal-art-stage,
+  .artwork-media-fallback
+) {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: #110d20;
+}
+
+html[data-theme="dark"] :is(
+  .illustrations-home .creator-mini img,
+  .illustrations-home .creator-mini-avatar,
+  .home-creator-row img,
+  .home-creator-avatar
+) {
+  border-color: rgba(255, 255, 255, 0.42);
+}
+
+html[data-theme="dark"] .mobile-dock {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(9, 7, 19, 0.92);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.36), 0 0 22px rgba(0, 240, 255, 0.08);
+}
+
+html[data-theme="dark"] .mobile-dock .mobile-dock-compose {
+  color: #160715;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-theme="dark"] body::after {
+    transform: rotate(-20deg);
+  }
+}
